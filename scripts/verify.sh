@@ -13,13 +13,13 @@ if [[ -x "${HOME}/dotfiles/bin/gh-actions-cost-guard" ]]; then
     "${HOME}/dotfiles/bin/gh-actions-cost-guard" .
 fi
 
-echo "[2/6] Running zero-leakage and core purity checks..."
+echo "[2/6] Running zero-leakage and genmod-core purity checks..."
 python3 - <<'PY'
 from pathlib import Path
 import re
+import subprocess
 import sys
 
-root = Path(".")
 forbidden_hex = [
     "2f55736572732f",          # home root
     "2f566f6c756d65732f",      # external vol
@@ -32,10 +32,17 @@ forbidden_hex = [
     "40676d61696c2e636f6d",    # personal email domain
 ]
 forbidden = [bytes.fromhex(h).decode("ascii") for h in forbidden_hex]
-skip_dirs = {".git", "target", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"}
+
+tracked_proc = subprocess.run(
+    ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+files = [Path(line) for line in tracked_proc.stdout.splitlines() if line.strip()]
 leaks = []
-for p in root.rglob("*"):
-    if not p.is_file() or any(part in skip_dirs for part in p.parts):
+for p in files:
+    if not p.is_file():
         continue
     try:
         txt = p.read_text(encoding="utf-8")
@@ -79,11 +86,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "[5/6] Running release test suite (cargo test --workspace --release)..."
 cargo test --workspace --release
 
-echo "[6/6] Running ruff check and idempotent live parity/scale benchmarks..."
+echo "[6/6] Running ruff check and live multi-engine parity/scale verification..."
 uvx ruff check benchmarks/
 TMP_BENCH_JSON="$(mktemp)"
 trap 'rm -f "$TMP_BENCH_JSON"' EXIT
-uv run --with numpy,scipy,statsmodels python3 benchmarks/run_benchmarks.py --check --out "$TMP_BENCH_JSON"
+if [[ -x "/tmp/sota-venv/bin/python" ]]; then
+    /tmp/sota-venv/bin/python benchmarks/run_benchmarks.py --check --runs 7 --out "$TMP_BENCH_JSON" >/dev/null
+else
+    uv run --with numpy,scipy,pandas,statsmodels python3 benchmarks/run_benchmarks.py --check --runs 7 --out "$TMP_BENCH_JSON" >/dev/null
+fi
+
 python3 - "$TMP_BENCH_JSON" <<'PY'
 import json
 import math
@@ -96,18 +108,14 @@ for label, path in [("live", live_path), ("committed", Path("benchmarks/results.
         print(f"ERROR: Missing {label} benchmark receipt at {path}", file=sys.stderr)
         sys.exit(1)
     data = json.loads(path.read_text(encoding="utf-8"))
-    rust_ms = data["engines"]["rust_m5"]["median_ms"]
-    py_ms = data["engines"]["python_m5"]["median_ms"]
+    engines = data["scale_workload"]["engines"]
+    for key in ("rust_1t", "rust_mt", "c_clang_o3_native", "python_statsmodels"):
+        ms = engines[key]["compute_median_ms"]
+        if not (math.isfinite(ms) and ms > 0):
+            print(f"ERROR: Invalid {label} timing for {key} in {path}", file=sys.stderr)
+            sys.exit(1)
     max_abs = data["parity"]["max_abs_diff"]
     iter_abs = data["parity"]["iterative_max_abs_diff"]
-    if not (math.isfinite(rust_ms) and rust_ms > 0 and math.isfinite(py_ms) and py_ms > 0):
-        print(f"ERROR: Invalid {label} benchmark timings in {path}", file=sys.stderr)
-        sys.exit(1)
-    if "r_m5" in data["engines"]:
-        r_ms = data["engines"]["r_m5"]["median_ms"]
-        if not (math.isfinite(r_ms) and r_ms > 0):
-            print(f"ERROR: Invalid {label} R timing in {path}", file=sys.stderr)
-            sys.exit(1)
     if not (math.isfinite(max_abs) and max_abs <= 1e-10):
         print(f"ERROR: {label} exact parity max_abs_diff={max_abs} exceeds 1e-10", file=sys.stderr)
         sys.exit(1)
@@ -115,8 +123,13 @@ for label, path in [("live", live_path), ("committed", Path("benchmarks/results.
         print(f"ERROR: {label} iterative parity max_abs_diff={iter_abs} exceeds 1e-6", file=sys.stderr)
         sys.exit(1)
     if label == "live":
+        r1 = engines["rust_1t"]["compute_median_ms"]
+        rmt = engines["rust_mt"]["compute_median_ms"]
+        c_ms = engines["c_clang_o3_native"]["compute_median_ms"]
+        py_ms = engines["python_statsmodels"]["compute_median_ms"]
         print(
-            f"Benchmark receipt verified: rust_ms={rust_ms:.3f}, py_ms={py_ms:.3f}, "
+            f"Benchmark receipt verified: rust_1t={r1:.3f}ms, rust_mt={rmt:.3f}ms, "
+            f"c_o3={c_ms:.3f}ms, py={py_ms:.3f}ms, "
             f"exact_abs_diff={max_abs:.3e}, iter_abs_diff={iter_abs:.3e}"
         )
 PY

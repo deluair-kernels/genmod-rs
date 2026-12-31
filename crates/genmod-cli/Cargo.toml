@@ -4,11 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Zero-dependency CLI for genmod-core"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-dependency CLI and in-process benchmark harness for genmod-core"
 
 [[bin]]
 name = "genmod"
 path = "src/main.rs"
+
+[[bin]]
+name = "genmod-bench"
+path = "src/bin/genmod_bench.rs"
 
 [dependencies]
 genmod-core = { path = "../genmod-core" }

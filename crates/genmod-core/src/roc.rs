@@ -72,26 +72,23 @@ pub struct DelongResult {
     pub n_neg: usize,
 }
 
-/// Computes 1-based mid-ranks for `values` using `order` (indices sorted ascending by `values`).
+/// Computes 1-based mid-ranks for `values` using cache-friendly `(value, index)` sorting.
 fn mid_ranks(values: &[f64]) -> Vec<f64> {
     let n = values.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| {
-        values[a]
-            .partial_cmp(&values[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let mut pairs: Vec<(f64, usize)> = values.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut ranks = vec![0.0; n];
     let mut i = 0;
     while i < n {
+        let v = pairs[i].0;
         let mut j = i + 1;
-        while j < n && values[order[j]] == values[order[i]] {
+        while j < n && pairs[j].0 == v {
             j += 1;
         }
         // 1-based ranks from (i + 1) to j inclusive: mean is 0.5 * ((i + 1) + j)
         let avg_rank = 0.5 * ((i + 1 + j) as f64);
-        for k in i..j {
-            ranks[order[k]] = avg_rank;
+        for &(_, orig_idx) in &pairs[i..j] {
+            ranks[orig_idx] = avg_rank;
         }
         i = j;
     }

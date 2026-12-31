@@ -1,37 +1,199 @@
 {
   "repo": "genmod-rs",
-  "crate": "genmod",
-  "domain": "health",
-  "measured_at_utc": "2026-12-31T01:24:47Z",
-  "primary_host": "m5",
-  "engines": {
-    "rust_m5": {
-      "median_ms": 91.639,
-      "scale_ms_median": 91.639,
-      "peak_rss_mib": 36.562,
-      "n_obs": 50000,
-      "threads": 1
+  "version": "0.2.0-sota-v2",
+  "measured_at_utc": "2026-12-31T07:12:58Z",
+  "host": {
+    "os": "macOS-26.7.5-arm64-arm-64bit",
+    "arch": "arm64",
+    "cpu": "Apple M4",
+    "logical_cores": 10,
+    "ram_gib": 16.0
+  },
+  "toolchains": {
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "stata": "StataNow/SE 19.5 (Apple Silicon)",
+    "r": "Rscript (R) version 4.6.2 (2026-10-29)",
+    "python": "Python 3.12.13 (numpy 2.6.0, statsmodels 0.15.0)"
+  },
+  "datasets": {
+    "cms_hcris_fy2024_sth.csv": {
+      "rows": 2977,
+      "cols": 18,
+      "bytes": 461270,
+      "sha256": "610e1b61c4cbe36a2cca7e1cf853f60874140638bb40924c62bf0945a63dcdf3"
     },
-    "python_m5": {
-      "median_ms": 1684.708,
-      "scale_ms_median": 1684.708,
-      "peak_rss_mib": 254.719,
-      "n_obs": 50000
+    "epil_thall_vail.csv": {
+      "rows": 236,
+      "cols": 9,
+      "bytes": 14894,
+      "sha256": "369ed906fe95234bcddc239e6d6b992034728f3f1d6fb75e09844f21f3fb36c8"
     },
-    "r_m5": {
-      "median_ms": 350.434,
-      "scale_ms_median": 350.434,
-      "peak_rss_mib": 151.656,
-      "n_obs": 50000
+    "fdic_insured_banks.csv": {
+      "rows": 4214,
+      "cols": 19,
+      "bytes": 564689,
+      "sha256": "6401eb50751d1d5673a06f046adf185ca3d4096a10206e04e7ab5a837958332f"
+    },
+    "fed_chgdel_quarterly.csv": {
+      "rows": 167,
+      "cols": 17,
+      "bytes": 19083,
+      "sha256": "c9965de26ea6bf0a48ea9be838138b9149f5d4ab9f34c62e40a8206e8c1ace4e"
+    },
+    "sipp1991_401k.csv": {
+      "rows": 9915,
+      "cols": 14,
+      "bytes": 510098,
+      "sha256": "d4d4a8a4a06f7ebf89b9b9b96139ef0c2ca31178be728770d6c747f8dc8f51c4"
     }
   },
-  "speedups": {
-    "rust_vs_python": 18.38,
-    "rust_vs_r": 3.82
+  "scale_workload": {
+    "description": "SIPP 1991 401(k) 20x stacked real empirical Binomial Logit GLM (N=198,300, p=9, tol=1e-12)",
+    "engines": {
+      "rust_1t": {
+        "compute_median_ms": 43.271,
+        "wall_median_ms": 120.672,
+        "peak_rss_mib": 61.422,
+        "n_obs": 198300,
+        "p_cols": 9,
+        "threads": 1,
+        "runs": 9,
+        "iterations": 6
+      },
+      "rust_mt": {
+        "compute_median_ms": 17.088,
+        "n_obs": 198300,
+        "p_cols": 9,
+        "threads": 10,
+        "runs": 9,
+        "iterations": 5
+      },
+      "c_clang_o3_native": {
+        "compute_median_ms": 34.077,
+        "wall_median_ms": 79.564,
+        "peak_rss_mib": 24.109,
+        "n_obs": 198300,
+        "p_cols": 9,
+        "threads": 1,
+        "runs": 9,
+        "iterations": 6
+      },
+      "python_statsmodels": {
+        "compute_median_ms": 103.064,
+        "wall_median_ms": 1167.697,
+        "peak_rss_mib": 463.688,
+        "n_obs": 198300,
+        "p_cols": 9,
+        "runs": 9
+      },
+      "r_glm": {
+        "compute_median_ms": 161.0,
+        "wall_median_ms": 354.634,
+        "peak_rss_mib": 254.703,
+        "n_obs": 198300,
+        "p_cols": 9,
+        "runs": 9
+      },
+      "stata_19_5_se": {
+        "compute_median_ms": 1032.0,
+        "wall_median_ms": 2248.386,
+        "peak_rss_mib": 338.406,
+        "n_obs": 198300,
+        "p_cols": 9,
+        "runs": 9
+      }
+    },
+    "speedups": {
+      "rust_1t_vs_c": 0.79,
+      "rust_mt_vs_c": 1.99,
+      "rust_1t_vs_python": 2.38,
+      "rust_mt_vs_python": 6.03,
+      "rust_1t_vs_r": 3.72,
+      "rust_mt_vs_r": 9.42,
+      "rust_1t_vs_stata": 23.85,
+      "rust_mt_vs_stata": 60.39
+    }
+  },
+  "secondary_benchmarks": {
+    "delong_roc_198k": {
+      "n_obs": 198300,
+      "n_models": 2,
+      "rust_compute_ms": 9.783,
+      "c_clang_o3_compute_ms": 43.764,
+      "python_scipy_compute_ms": 57.626,
+      "rust_vs_c": 4.47,
+      "rust_vs_python": 5.89
+    },
+    "fdic_state_gee_4180": {
+      "n_obs": 4167,
+      "n_clusters": 55,
+      "max_cluster_size": 345,
+      "corr": "exchangeable",
+      "rust_compute_ms": 2.303,
+      "stata_xtgee_compute_ms": 311.0,
+      "python_statsmodels_compute_ms": 11.391,
+      "rust_vs_stata": 135.04,
+      "rust_vs_python": 4.95
+    }
+  },
+  "empirical_findings": {
+    "sipp1991_401k_logit": {
+      "n_obs": 9915,
+      "deviance": 10369.428252,
+      "log_likelihood": -5184.714126,
+      "c_statistic": 0.713166,
+      "brier_score": 0.17381,
+      "mcfadden_r2": 0.090183,
+      "beta_inc_10k": 0.208435,
+      "se_inc_10k_model": 0.01209,
+      "se_inc_10k_hc3": 0.013119
+    },
+    "fdic_2026q3_credit_risk": {
+      "n_banks": 4167,
+      "n_states": 55,
+      "n_stress_gt2pct": 530,
+      "n_severe_gt5pct": 99,
+      "delong_auc_baseline": 0.587028,
+      "delong_auc_full": 0.637991,
+      "delong_auc_diff": -0.050963,
+      "delong_z": -4.4333,
+      "delong_p": 9.278667488565873e-06,
+      "firth_severe_beta_log_asset": -0.468725,
+      "firth_severe_beta_eq_ratio": 0.033038,
+      "tweedie_p15_dispersion": 4.183182,
+      "gee_state_se_lz_log_asset": 0.054223,
+      "gee_state_se_md_log_asset": 0.057302,
+      "gee_state_se_kc_log_asset": 0.055728,
+      "gee_state_se_fg_log_asset": 0.056103
+    },
+    "cms_fy2024_hospitals": {
+      "n_hospitals": 2977,
+      "gamma_beta_log_beds": 0.796845,
+      "gamma_beta_teaching": 0.373121,
+      "gamma_beta_log_wage": 1.003098,
+      "gamma_dispersion": 0.480375,
+      "gamma_se_log_beds_model": 0.014916,
+      "gamma_se_log_beds_crv1": 0.035379,
+      "nb2_discharges_alpha": 0.188695
+    },
+    "epil_thall_vail_gee": {
+      "n_obs": 236,
+      "n_subjects": 59,
+      "exch_beta_trt": -0.011391,
+      "exch_se_lz_trt": 0.191936,
+      "exch_se_md_trt": 0.270498,
+      "exch_qic": -1224.5194,
+      "ar1_qic": -1219.6925
+    }
   },
   "parity": {
-    "max_abs_diff": 2.2737367544323206e-13,
-    "max_rel_diff": 4.549216339702542e-13,
-    "iterative_max_abs_diff": 5.801189112419891e-08
+    "exact_checks_count": 159,
+    "max_abs_diff": 4.6203041392800515e-11,
+    "max_rel_diff": 5.021543815194398e-11,
+    "worst_exact_metric": "cms_gamma_r_beta[0]",
+    "iterative_checks_count": 69,
+    "iterative_max_abs_diff": 2.3823044226212176e-07,
+    "worst_iterative_metric": "fdic_mn_r_coef[16]"
   }
 }

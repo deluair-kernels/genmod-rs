@@ -19,9 +19,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod csv;
 pub mod error;
 pub mod gee;
 pub mod glm;
+pub mod inference;
 pub mod json;
 pub mod linalg;
 pub mod logistic;
@@ -29,6 +31,7 @@ pub mod math;
 pub mod roc;
 pub mod zero_inflated;
 
+pub use csv::{parse_csv_line, parse_optional_f64, CsvExtractSpec, CsvTable, ExtractedDataset};
 pub use error::{GenmodError, Result};
 pub use gee::{
     fit_alr, fit_gee, fit_wgee, AlrConfig, AlrResult, CorrStructure, GeeConfig, GeeResult,
@@ -37,8 +40,12 @@ pub use gee::{
 pub use glm::{
     fit_glm, glm_profile_likelihood_cis, DispersionMethod, Family, GlmConfig, GlmResult, Link,
 };
+pub use inference::{
+    binary_fit_metrics, compute_glm_vcov, hosmer_lemeshow_test, wald_contrast_test,
+    BinaryFitMetrics, HosmerLemeshowResult, VcovResult, VcovSpec, WaldContrastResult,
+};
 pub use json::JsonValue;
-pub use linalg::Mat;
+pub use linalg::{quad_form_sym, rank_revealing_columns, Mat};
 pub use logistic::{
     firth_profile_likelihood_cis, fit_exact_logistic, fit_firth_logistic, fit_multinomial_logit,
     fit_ordinal_logit, ExactLogisticConfig, ExactLogisticResult, ExactLogisticTerm, FirthConfig,

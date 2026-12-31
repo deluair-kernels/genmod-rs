@@ -1,12 +1,13 @@
 //! Exponential-family Generalized Linear Models (`PROC GENMOD`).
 
 use crate::error::{GenmodError, Result};
-use crate::linalg::{dot, lu_inv, spd_solve_vec, Mat};
+use crate::linalg::{dot, lu_inv, quad_form_sym, rank_revealing_columns, spd_solve_vec, Mat};
 use crate::math::{
     brent_root, chi2_sf, digamma, expit, ln_binom, ln_gamma, log_tweedie_density, norm_cdf,
     norm_pdf, norm_ppf, trigamma, two_sided_norm_p,
 };
 use std::f64::consts::PI;
+use std::thread;
 
 /// Exponential-family distribution specification.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +98,10 @@ pub struct GlmConfig {
     pub tol: f64,
     /// Maximum IRLS iterations.
     pub max_iter: usize,
+    /// Number of worker threads (`1` = single-threaded, `0` = auto available parallelism).
+    pub threads: usize,
+    /// Automatically alias rank-deficient / collinear columns via pivoted QR instead of failing.
+    pub allow_rank_deficient: bool,
 }
 
 impl Default for GlmConfig {
@@ -109,6 +114,8 @@ impl Default for GlmConfig {
             offset: None,
             tol: 1e-12,
             max_iter: 200,
+            threads: 1,
+            allow_rank_deficient: true,
         }
     }
 }
@@ -138,6 +145,8 @@ pub struct GlmResult {
     pub working_weights: Vec<f64>,
     /// Hat matrix diagonal `h_i = W_i * x_i^T (X^T W X)^-1 x_i`.
     pub hat_diag: Vec<f64>,
+    /// Cook's distance per observation `(r_P_i^2 / (rank * phi)) * (h_i / (1 - h_i)^2)`.
+    pub cooks_distance: Vec<f64>,
     /// Raw residuals `y_i - mu_i` (for Binomial with trials, `y_i / n_i - mu_i`).
     pub raw_residuals: Vec<f64>,
     /// Pearson residuals `sqrt(w_eff) * (y - mu) / sqrt(V(mu))`.
@@ -162,7 +171,11 @@ pub struct GlmResult {
     pub nb_alpha: Option<f64>,
     /// Standard error of `nb_alpha` (when estimated by MLE).
     pub nb_alpha_se: Option<f64>,
-    /// Residual degrees of freedom (`n - p`).
+    /// Effective column rank of the design matrix.
+    pub rank: usize,
+    /// Per-column alias mask (`true` if column was dropped as collinear).
+    pub aliased: Vec<bool>,
+    /// Residual degrees of freedom (`n - rank`).
     pub df_resid: usize,
     /// Number of observations.
     pub n_obs: usize,
@@ -614,6 +627,279 @@ struct IrlsParams<'a> {
     nb_alpha: f64,
     tol: f64,
     max_iter: usize,
+    threads: usize,
+}
+
+fn resolve_threads(requested: usize, n: usize) -> usize {
+    if n < 8_192 {
+        return 1;
+    }
+    if requested == 0 {
+        thread::available_parallelism()
+            .map_or(1, |v| v.get())
+            .min(n / 4_096)
+            .max(1)
+    } else {
+        requested.min(n / 4_096).max(1)
+    }
+}
+
+/// Fused single-pass accumulation of `w_work[start..end]`, upper triangle of `X^T W X`,
+/// and `X^T W z` over a contiguous row slice (zero heap allocations).
+#[allow(clippy::too_many_arguments)]
+fn accumulate_irls_slice(
+    x_data: &[f64],
+    p: usize,
+    y_prop: &[f64],
+    eff_w: &[f64],
+    offset: &[f64],
+    eta: &[f64],
+    mu: &[f64],
+    w_work_out: &mut [f64],
+    family: &Family,
+    link: ResolvedLink,
+    nb_alpha: f64,
+    xtwx_out: &mut [f64],
+    xtwz_out: &mut [f64],
+) {
+    let n_chunk = y_prop.len();
+    xtwx_out.fill(0.0);
+    xtwz_out.fill(0.0);
+
+    match (family, link) {
+        (Family::Binomial { .. }, ResolvedLink::Logit) => {
+            if p <= 16 {
+                let mut loc_m = [0.0_f64; 256];
+                let mut loc_v = [0.0_f64; 16];
+                for (i, row) in x_data.chunks_exact(p).enumerate().take(n_chunk) {
+                    let m = mu[i];
+                    let ew = eff_w[i];
+                    let wi = (ew * m * (1.0 - m)).max(1e-18);
+                    w_work_out[i] = wi;
+                    let wz = wi * (eta[i] - offset[i]) + ew * (y_prop[i] - m);
+                    for j in 0..p {
+                        let xj = row[j];
+                        loc_v[j] += wz * xj;
+                        let w_xj = wi * xj;
+                        let m_row = &mut loc_m[j * 16..j * 16 + p];
+                        for (dst, &xk) in m_row[j..].iter_mut().zip(&row[j..]) {
+                            *dst += w_xj * xk;
+                        }
+                    }
+                }
+                for j in 0..p {
+                    xtwz_out[j] = loc_v[j];
+                    for k in j..p {
+                        xtwx_out[j * p + k] = loc_m[j * 16 + k];
+                    }
+                }
+            } else {
+                for (i, row) in x_data.chunks_exact(p).enumerate().take(n_chunk) {
+                    let m = mu[i];
+                    let ew = eff_w[i];
+                    let wi = (ew * m * (1.0 - m)).max(1e-18);
+                    w_work_out[i] = wi;
+                    let wz = wi * (eta[i] - offset[i]) + ew * (y_prop[i] - m);
+                    for j in 0..p {
+                        let xj = row[j];
+                        xtwz_out[j] += wz * xj;
+                        let w_xj = wi * xj;
+                        let off = j * p;
+                        for (dst, &xk) in xtwx_out[off + j..off + p].iter_mut().zip(&row[j..]) {
+                            *dst += w_xj * xk;
+                        }
+                    }
+                }
+            }
+        }
+        (Family::Poisson, ResolvedLink::Log) => {
+            for i in 0..n_chunk {
+                let m = mu[i].max(1e-15);
+                let ew = eff_w[i];
+                let wi = (ew * m).max(1e-18);
+                w_work_out[i] = wi;
+                let wz = wi * (eta[i] - offset[i]) + ew * (y_prop[i] - m);
+                let row = &x_data[i * p..(i + 1) * p];
+                for j in 0..p {
+                    let xj = row[j];
+                    xtwz_out[j] += wz * xj;
+                    let w_xj = wi * xj;
+                    let off = j * p;
+                    for k in j..p {
+                        xtwx_out[off + k] += w_xj * row[k];
+                    }
+                }
+            }
+        }
+        (Family::Gamma, ResolvedLink::Log) => {
+            for i in 0..n_chunk {
+                let m = mu[i].max(1e-15);
+                let wi = eff_w[i].max(1e-18);
+                w_work_out[i] = wi;
+                let wz = wi * ((eta[i] - offset[i]) + (y_prop[i] / m - 1.0));
+                let row = &x_data[i * p..(i + 1) * p];
+                for j in 0..p {
+                    let xj = row[j];
+                    xtwz_out[j] += wz * xj;
+                    let w_xj = wi * xj;
+                    let off = j * p;
+                    for k in j..p {
+                        xtwx_out[off + k] += w_xj * row[k];
+                    }
+                }
+            }
+        }
+        (Family::Gaussian, ResolvedLink::Identity) => {
+            for i in 0..n_chunk {
+                let wi = eff_w[i].max(1e-18);
+                w_work_out[i] = wi;
+                let wz = wi * (y_prop[i] - offset[i]);
+                let row = &x_data[i * p..(i + 1) * p];
+                for j in 0..p {
+                    let xj = row[j];
+                    xtwz_out[j] += wz * xj;
+                    let w_xj = wi * xj;
+                    let off = j * p;
+                    for k in j..p {
+                        xtwx_out[off + k] += w_xj * row[k];
+                    }
+                }
+            }
+        }
+        _ => {
+            for i in 0..n_chunk {
+                let dmu = link_dmu_deta(link, eta[i], mu[i]);
+                let v = variance_fn(family, mu[i], nb_alpha);
+                let wi_raw = eff_w[i] * (dmu * dmu) / v;
+                let wi = if wi_raw.is_finite() && wi_raw > 1e-18 {
+                    wi_raw
+                } else {
+                    1e-18
+                };
+                w_work_out[i] = wi;
+                let z_i = (eta[i] - offset[i]) + (y_prop[i] - mu[i]) / dmu;
+                let wz = wi * z_i;
+                let row = &x_data[i * p..(i + 1) * p];
+                for j in 0..p {
+                    let xj = row[j];
+                    xtwz_out[j] += wz * xj;
+                    let w_xj = wi * xj;
+                    let off = j * p;
+                    for k in j..p {
+                        xtwx_out[off + k] += w_xj * row[k];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates `eta = X * beta + offset`, `mu = g^-1(eta)`, and deviance over a contiguous slice.
+#[allow(clippy::too_many_arguments)]
+fn eval_step_slice(
+    x_data: &[f64],
+    p: usize,
+    beta: &[f64],
+    y_prop: &[f64],
+    eff_w: &[f64],
+    offset: &[f64],
+    family: &Family,
+    link: ResolvedLink,
+    nb_alpha: f64,
+    next_eta: &mut [f64],
+    next_mu: &mut [f64],
+) -> (bool, f64) {
+    let n_chunk = y_prop.len();
+    let mut dev_sum = 0.0;
+
+    match (family, link) {
+        (Family::Binomial { .. }, ResolvedLink::Logit) => {
+            let beta = &beta[..p];
+            for (i, row) in x_data.chunks_exact(p).enumerate().take(n_chunk) {
+                let mut e = offset[i];
+                for (&xr, &bj) in row.iter().zip(beta.iter()) {
+                    e += xr * bj;
+                }
+                if !e.is_finite() {
+                    return (false, f64::NAN);
+                }
+                let ec = e.clamp(-35.0, 35.0);
+                // Single exp + single log computes both mu and Bernoulli deviance
+                let (m, neg_ln_m, neg_ln_1mm) = if ec >= 0.0 {
+                    let t = (-ec).exp();
+                    let l1p = if t > 1e-4 { (1.0 + t).ln() } else { t.ln_1p() };
+                    ((1.0 / (1.0 + t)).clamp(1e-15, 1.0 - 1e-15), l1p, ec + l1p)
+                } else {
+                    let t = ec.exp();
+                    let l1p = if t > 1e-4 { (1.0 + t).ln() } else { t.ln_1p() };
+                    ((t / (1.0 + t)).clamp(1e-15, 1.0 - 1e-15), -ec + l1p, l1p)
+                };
+                next_eta[i] = e;
+                next_mu[i] = m;
+                let yi = y_prop[i];
+                let d_unit = if yi == 0.0 {
+                    2.0 * neg_ln_1mm
+                } else if yi == 1.0 {
+                    2.0 * neg_ln_m
+                } else {
+                    let t1 = yi * (yi / m).ln();
+                    let t2 = (1.0 - yi) * ((1.0 - yi) / (1.0 - m)).ln();
+                    2.0 * (t1 + t2).max(0.0)
+                };
+                dev_sum += eff_w[i] * d_unit;
+            }
+            (true, dev_sum)
+        }
+        (Family::Poisson, ResolvedLink::Log) => {
+            for i in 0..n_chunk {
+                let row = &x_data[i * p..(i + 1) * p];
+                let mut e = offset[i];
+                for j in 0..p {
+                    e += row[j] * beta[j];
+                }
+                if !e.is_finite() {
+                    return (false, f64::NAN);
+                }
+                let m = e.clamp(-35.0, 35.0).exp();
+                if !m.is_finite() || m <= 0.0 {
+                    return (false, f64::NAN);
+                }
+                next_eta[i] = e;
+                next_mu[i] = m;
+                let yi = y_prop[i];
+                let t = if yi > 0.0 { yi * (yi / m).ln() } else { 0.0 };
+                dev_sum += eff_w[i] * 2.0 * (t - (yi - m)).max(0.0);
+            }
+            (true, dev_sum)
+        }
+        _ => {
+            for i in 0..n_chunk {
+                let row = &x_data[i * p..(i + 1) * p];
+                let mut e = offset[i];
+                for j in 0..p {
+                    e += row[j] * beta[j];
+                }
+                let m = link_mu(link, e);
+                if !e.is_finite()
+                    || !m.is_finite()
+                    || (matches!(
+                        family,
+                        Family::Poisson
+                            | Family::Gamma
+                            | Family::InverseGaussian
+                            | Family::NegativeBinomial { .. }
+                    ) && m <= 0.0)
+                    || (matches!(family, Family::Binomial { .. }) && (m <= 0.0 || m >= 1.0))
+                {
+                    return (false, f64::NAN);
+                }
+                next_eta[i] = e;
+                next_mu[i] = m;
+                dev_sum += eff_w[i] * unit_deviance(family, y_prop[i], m, nb_alpha);
+            }
+            (true, dev_sum)
+        }
+    }
 }
 
 fn run_irls(params: &IrlsParams<'_>, beta_init: Option<&[f64]>) -> Result<IrlsOutput> {
@@ -628,6 +914,7 @@ fn run_irls(params: &IrlsParams<'_>, beta_init: Option<&[f64]>) -> Result<IrlsOu
     let max_iter = params.max_iter;
     let n = x.rows;
     let p = x.cols;
+    let n_threads = resolve_threads(params.threads, n);
 
     let mut eta = vec![0.0; n];
     let mut mu = if let Some(b0) = beta_init {
@@ -649,81 +936,187 @@ fn run_irls(params: &IrlsParams<'_>, beta_init: Option<&[f64]>) -> Result<IrlsOu
         vec![0.0; p]
     };
 
-    let mut deviance = (0..n)
-        .map(|i| eff_w[i] * unit_deviance(family, y_prop[i], mu[i], nb_alpha))
-        .sum::<f64>();
+    let mut deviance = if beta_init.is_some() {
+        (0..n)
+            .map(|i| eff_w[i] * unit_deviance(family, y_prop[i], mu[i], nb_alpha))
+            .sum::<f64>()
+    } else {
+        f64::INFINITY
+    };
 
     let mut w_work = vec![1.0; n];
+    let mut xtwx = Mat::zeros(p, p);
+    let mut xtwz = vec![0.0; p];
+    let mut delta = vec![0.0; p];
+    let mut next_beta = vec![0.0; p];
+    let mut next_eta = vec![0.0; n];
+    let mut next_mu = vec![0.0; n];
+
     let mut converged = false;
     let mut iters = 0;
 
     for iter in 0..max_iter {
         iters = iter + 1;
-        let mut z = vec![0.0; n];
-        for i in 0..n {
-            let dmu = link_dmu_deta(link, eta[i], mu[i]);
-            let v = variance_fn(family, mu[i], nb_alpha);
-            let wi = eff_w[i] * (dmu * dmu) / v;
-            w_work[i] = if wi.is_finite() && wi > 1e-18 {
-                wi
-            } else {
-                1e-18
-            };
-            z[i] = (eta[i] - offset[i]) + (y_prop[i] - mu[i]) / dmu;
-        }
 
-        let xtwx = x.xtwx(&w_work)?;
-        let mut xtwz = vec![0.0; p];
-        for i in 0..n {
-            let wz = w_work[i] * z[i];
-            let row = x.row(i);
-            for j in 0..p {
-                xtwz[j] += wz * row[j];
+        if n_threads <= 1 {
+            accumulate_irls_slice(
+                &x.data,
+                p,
+                y_prop,
+                eff_w,
+                offset,
+                &eta,
+                &mu,
+                &mut w_work,
+                family,
+                link,
+                nb_alpha,
+                &mut xtwx.data,
+                &mut xtwz,
+            );
+        } else {
+            let chunk_rows = n.div_ceil(n_threads);
+            let mut partials: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(n_threads);
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                let mut w_rem = w_work.as_mut_slice();
+                for t in 0..n_threads {
+                    let start = t * chunk_rows;
+                    if start >= n {
+                        break;
+                    }
+                    let end = ((t + 1) * chunk_rows).min(n);
+                    let len = end - start;
+                    let (w_chunk, rest) = w_rem.split_at_mut(len);
+                    w_rem = rest;
+                    let x_slice = &x.data[start * p..end * p];
+                    let y_slice = &y_prop[start..end];
+                    let ew_slice = &eff_w[start..end];
+                    let off_slice = &offset[start..end];
+                    let eta_slice = &eta[start..end];
+                    let mu_slice = &mu[start..end];
+                    handles.push(s.spawn(move || {
+                        let mut loc_xtwx = vec![0.0; p * p];
+                        let mut loc_xtwz = vec![0.0; p];
+                        accumulate_irls_slice(
+                            x_slice,
+                            p,
+                            y_slice,
+                            ew_slice,
+                            off_slice,
+                            eta_slice,
+                            mu_slice,
+                            w_chunk,
+                            family,
+                            link,
+                            nb_alpha,
+                            &mut loc_xtwx,
+                            &mut loc_xtwz,
+                        );
+                        (loc_xtwx, loc_xtwz)
+                    }));
+                }
+                for h in handles {
+                    if let Ok(res) = h.join() {
+                        partials.push(res);
+                    }
+                }
+            });
+            xtwx.data.fill(0.0);
+            xtwz.fill(0.0);
+            for (loc_m, loc_v) in &partials {
+                for j in 0..p {
+                    xtwz[j] += loc_v[j];
+                    let off = j * p;
+                    for k in j..p {
+                        xtwx.data[off + k] += loc_m[off + k];
+                    }
+                }
+            }
+        }
+        for j in 0..p {
+            for k in (j + 1)..p {
+                xtwx.data[k * p + j] = xtwx.data[j * p + k];
             }
         }
 
         let beta_prop = spd_solve_vec(&xtwx, &xtwz)?;
-        let delta: Vec<f64> = beta_prop
-            .iter()
-            .zip(beta.iter())
-            .map(|(a, b)| a - b)
-            .collect();
+        for j in 0..p {
+            delta[j] = beta_prop[j] - beta[j];
+        }
 
         // Step-halving for monotone deviance decrease (from iter > 0)
         let mut step = 1.0;
         let mut accepted = false;
-        let mut next_beta = beta_prop.clone();
-        let mut next_eta = vec![0.0; n];
-        let mut next_mu = vec![0.0; n];
         let mut next_dev = deviance;
 
         for halve in 0..30 {
             for j in 0..p {
                 next_beta[j] = beta[j] + step * delta[j];
             }
-            let mut valid = true;
-            let mut dev_sum = 0.0;
-            for i in 0..n {
-                let e = dot(x.row(i), &next_beta) + offset[i];
-                let m = link_mu(link, e);
-                if !e.is_finite()
-                    || !m.is_finite()
-                    || (matches!(
-                        family,
-                        Family::Poisson
-                            | Family::Gamma
-                            | Family::InverseGaussian
-                            | Family::NegativeBinomial { .. }
-                    ) && m <= 0.0)
-                    || (matches!(family, Family::Binomial { .. }) && (m <= 0.0 || m >= 1.0))
-                {
-                    valid = false;
-                    break;
-                }
-                next_eta[i] = e;
-                next_mu[i] = m;
-                dev_sum += eff_w[i] * unit_deviance(family, y_prop[i], m, nb_alpha);
-            }
+
+            let (valid, dev_sum) = if n_threads <= 1 {
+                eval_step_slice(
+                    &x.data,
+                    p,
+                    &next_beta,
+                    y_prop,
+                    eff_w,
+                    offset,
+                    family,
+                    link,
+                    nb_alpha,
+                    &mut next_eta,
+                    &mut next_mu,
+                )
+            } else {
+                let chunk_rows = n.div_ceil(n_threads);
+                let mut all_valid = true;
+                let mut total_dev = 0.0;
+                let nb_ref = &next_beta;
+                thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    let mut eta_rem = next_eta.as_mut_slice();
+                    let mut mu_rem = next_mu.as_mut_slice();
+                    for t in 0..n_threads {
+                        let start = t * chunk_rows;
+                        if start >= n {
+                            break;
+                        }
+                        let end = ((t + 1) * chunk_rows).min(n);
+                        let len = end - start;
+                        let (e_chunk, e_rest) = eta_rem.split_at_mut(len);
+                        eta_rem = e_rest;
+                        let (m_chunk, m_rest) = mu_rem.split_at_mut(len);
+                        mu_rem = m_rest;
+                        let x_slice = &x.data[start * p..end * p];
+                        let y_slice = &y_prop[start..end];
+                        let ew_slice = &eff_w[start..end];
+                        let off_slice = &offset[start..end];
+                        handles.push(s.spawn(move || {
+                            eval_step_slice(
+                                x_slice, p, nb_ref, y_slice, ew_slice, off_slice, family, link,
+                                nb_alpha, e_chunk, m_chunk,
+                            )
+                        }));
+                    }
+                    for h in handles {
+                        match h.join() {
+                            Ok((ok, d)) => {
+                                if !ok {
+                                    all_valid = false;
+                                }
+                                total_dev += d;
+                            }
+                            Err(_) => {
+                                all_valid = false;
+                            }
+                        }
+                    }
+                });
+                (all_valid, total_dev)
+            };
+
             if valid
                 && dev_sum.is_finite()
                 && (iter == 0 && beta_init.is_none()
@@ -750,17 +1143,31 @@ fn run_irls(params: &IrlsParams<'_>, beta_init: Option<&[f64]>) -> Result<IrlsOu
             .fold(0.0_f64, f64::max);
         let rel_dev = (deviance - next_dev).abs() / (0.1 + next_dev);
 
-        beta = next_beta;
-        eta = next_eta;
-        mu = next_mu;
+        beta.copy_from_slice(&next_beta);
+        std::mem::swap(&mut eta, &mut next_eta);
+        std::mem::swap(&mut mu, &mut next_mu);
         deviance = next_dev;
 
         if (iter > 0 || beta_init.is_some()) && max_db <= tol && rel_dev <= tol {
             // Recompute final working weights at converged mu
-            for i in 0..n {
-                let dmu = link_dmu_deta(link, eta[i], mu[i]);
-                let v = variance_fn(family, mu[i], nb_alpha);
-                w_work[i] = (eff_w[i] * (dmu * dmu) / v).max(1e-18);
+            match (family, link) {
+                (Family::Binomial { .. }, ResolvedLink::Logit) => {
+                    for i in 0..n {
+                        w_work[i] = (eff_w[i] * mu[i] * (1.0 - mu[i])).max(1e-18);
+                    }
+                }
+                (Family::Poisson, ResolvedLink::Log) => {
+                    for i in 0..n {
+                        w_work[i] = (eff_w[i] * mu[i]).max(1e-18);
+                    }
+                }
+                _ => {
+                    for i in 0..n {
+                        let dmu = link_dmu_deta(link, eta[i], mu[i]);
+                        let v = variance_fn(family, mu[i], nb_alpha);
+                        w_work[i] = (eff_w[i] * (dmu * dmu) / v).max(1e-18);
+                    }
+                }
             }
             converged = true;
             break;
@@ -844,6 +1251,13 @@ fn compute_null_deviance(
         / w_sum;
     let has_varying_offset = offset.iter().any(|&o| (o - offset[0]).abs() > 1e-12);
     if !has_varying_offset {
+        if matches!(family, Family::Binomial { .. })
+            && y_prop.iter().all(|&yi| yi == 0.0 || yi == 1.0)
+        {
+            let m0 = y_bar.clamp(1e-15, 1.0 - 1e-15);
+            let sum_wy: f64 = y_prop.iter().zip(eff_w.iter()).map(|(&y, &w)| y * w).sum();
+            return -2.0 * (sum_wy * m0.ln() + (w_sum - sum_wy) * (1.0 - m0).ln());
+        }
         let m0 = match family {
             Family::Binomial { .. } => y_bar.clamp(1e-15, 1.0 - 1e-15),
             Family::Poisson
@@ -869,6 +1283,7 @@ fn compute_null_deviance(
             nb_alpha,
             tol: 1e-10,
             max_iter: 100,
+            threads: 1,
         };
         if let Ok(out) = run_irls(&irls_p, None) {
             return out.deviance;
@@ -1063,12 +1478,96 @@ fn compute_log_likelihood(inp: &LlInputs<'_>) -> Result<f64> {
 }
 
 /// Fits an exponential-family Generalized Linear Model (`PROC GENMOD`).
+///
+/// Automatically aliases linearly dependent columns via column-pivoted Householder QR when
+/// `config.allow_rank_deficient` is enabled and the full-rank Cholesky system is singular.
 pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
+    let full_attempt = fit_glm_full_rank(x, y, config);
+    let needs_rank_fallback = match &full_attempt {
+        Ok(res) => !res.converged && config.allow_rank_deficient && x.cols > 1,
+        Err(GenmodError::SingularMatrix(_)) => config.allow_rank_deficient && x.cols > 1,
+        Err(_) => false,
+    };
+    if !needs_rank_fallback {
+        return full_attempt;
+    }
+
+    let (active, aliased) = rank_revealing_columns(x, 1e-10)?;
+    if active.is_empty() {
+        return Err(GenmodError::SingularMatrix(
+            "design matrix has numerical rank 0".to_string(),
+        ));
+    }
+    if active.len() == x.cols {
+        return full_attempt;
+    }
+    let x_red = x.select_columns(&active);
+    let mut sub_cfg = config.clone();
+    sub_cfg.allow_rank_deficient = false;
+    let sub = fit_glm_full_rank(&x_red, y, &sub_cfg)?;
+
+    let p = x.cols;
+    let rank = active.len();
+    let mut beta = vec![0.0; p];
+    let mut std_errors = vec![0.0; p];
+    let mut robust_std_errors = vec![0.0; p];
+    let mut z_stats = vec![0.0; p];
+    let mut p_values = vec![1.0; p];
+    let mut cov_model = Mat::zeros(p, p);
+    let mut cov_robust = Mat::zeros(p, p);
+
+    for (ai, &gi) in active.iter().enumerate() {
+        beta[gi] = sub.beta[ai];
+        std_errors[gi] = sub.std_errors[ai];
+        robust_std_errors[gi] = sub.robust_std_errors[ai];
+        z_stats[gi] = sub.z_stats[ai];
+        p_values[gi] = sub.p_values[ai];
+        for (aj, &gj) in active.iter().enumerate() {
+            cov_model.set(gi, gj, sub.cov_model.get(ai, aj));
+            cov_robust.set(gi, gj, sub.cov_robust.get(ai, aj));
+        }
+    }
+
+    Ok(GlmResult {
+        beta,
+        std_errors,
+        robust_std_errors,
+        cov_model,
+        cov_robust,
+        z_stats,
+        p_values,
+        eta: sub.eta,
+        mu: sub.mu,
+        working_weights: sub.working_weights,
+        hat_diag: sub.hat_diag,
+        cooks_distance: sub.cooks_distance,
+        raw_residuals: sub.raw_residuals,
+        pearson_residuals: sub.pearson_residuals,
+        deviance_residuals: sub.deviance_residuals,
+        deviance: sub.deviance,
+        null_deviance: sub.null_deviance,
+        pearson_chi2: sub.pearson_chi2,
+        dispersion: sub.dispersion,
+        log_likelihood: sub.log_likelihood,
+        aic: sub.aic,
+        bic: sub.bic,
+        nb_alpha: sub.nb_alpha,
+        nb_alpha_se: sub.nb_alpha_se,
+        rank,
+        aliased,
+        df_resid: sub.df_resid,
+        n_obs: sub.n_obs,
+        iterations: sub.iterations,
+        converged: sub.converged,
+    })
+}
+
+fn fit_glm_full_rank(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
     let (y_prop, eff_w, offset) = validate_glm_inputs(x, y, config)?;
     let link = resolve_link(&config.family, config.link)?;
     let n = x.rows;
     let p = x.cols;
-    let prior_w = config.weights.clone().unwrap_or_else(|| vec![1.0; n]);
+    let n_threads = resolve_threads(config.threads, n);
 
     let (mut nb_alpha, mut nb_alpha_se, beta, eta, mu, w_work, deviance, iterations, converged) =
         match &config.family {
@@ -1085,6 +1584,7 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
                     nb_alpha: 0.0,
                     tol: config.tol,
                     max_iter: config.max_iter,
+                    threads: config.threads,
                 };
                 let pois_out = run_irls(&pois_p, None)?;
                 let mut b = pois_out.beta;
@@ -1117,6 +1617,7 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
                         nb_alpha: alpha_cur,
                         tol: config.tol,
                         max_iter: config.max_iter,
+                        threads: config.threads,
                     };
                     let out = run_irls(&nb_p, Some(&b))?;
                     tot_it += out.iterations;
@@ -1163,6 +1664,7 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
                     nb_alpha: *a,
                     tol: config.tol,
                     max_iter: config.max_iter,
+                    threads: config.threads,
                 };
                 let out = run_irls(&p_irls, None)?;
                 (
@@ -1188,6 +1690,7 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
                     nb_alpha: 0.0,
                     tol: config.tol,
                     max_iter: config.max_iter,
+                    threads: config.threads,
                 };
                 let out = run_irls(&p_irls, None)?;
                 (
@@ -1205,22 +1708,269 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
         };
 
     let df_resid = n.saturating_sub(p).max(1);
-    let mut pearson_chi2 = 0.0;
-    let mut raw_residuals = Vec::with_capacity(n);
-    let mut pearson_residuals = Vec::with_capacity(n);
-    let mut deviance_residuals = Vec::with_capacity(n);
 
-    for i in 0..n {
-        let r = y_prop[i] - mu[i];
-        let v = variance_fn(&config.family, mu[i], nb_alpha);
-        let pr = (eff_w[i].sqrt()) * r / v.sqrt();
-        let d_i = eff_w[i] * unit_deviance(&config.family, y_prop[i], mu[i], nb_alpha);
-        let sign = if r >= 0.0 { 1.0 } else { -1.0 };
-        raw_residuals.push(r);
-        pearson_residuals.push(pr);
-        deviance_residuals.push(sign * d_i.max(0.0).sqrt());
-        pearson_chi2 += pr * pr;
+    // Fused pass 1: compute X^T W X, HC0 meat, residuals, and pearson_chi2 in ONE scan over X
+    let mut raw_residuals = vec![0.0; n];
+    let mut pearson_residuals = vec![0.0; n];
+    let mut deviance_residuals = vec![0.0; n];
+    let mut pearson_chi2 = 0.0;
+    let mut xtwx = Mat::zeros(p, p);
+    let mut meat = Mat::zeros(p, p);
+    let is_binom_logit = matches!(
+        (&config.family, link),
+        (Family::Binomial { .. }, ResolvedLink::Logit)
+    );
+
+    if n_threads <= 1 {
+        let xtwx_data = &mut xtwx.data;
+        let meat_data = &mut meat.data;
+        if is_binom_logit {
+            let mut loc_x = [0.0_f64; 256];
+            let mut loc_m = [0.0_f64; 256];
+            let use_stack = p <= 16;
+            for (i, row) in x.data.chunks_exact(p).enumerate().take(n) {
+                let m = mu[i];
+                let yi = y_prop[i];
+                let ew = eff_w[i];
+                let r = yi - m;
+                let v = (m * (1.0 - m)).max(1e-15);
+                let pr = (ew / v).sqrt() * r;
+                let d_unit = if yi == 0.0 {
+                    -2.0 * (1.0 - m).ln()
+                } else if yi == 1.0 {
+                    -2.0 * m.ln()
+                } else {
+                    unit_deviance(&config.family, yi, m, nb_alpha)
+                };
+                raw_residuals[i] = r;
+                pearson_residuals[i] = pr;
+                let d_sqrt = (ew * d_unit).max(0.0).sqrt();
+                deviance_residuals[i] = if r >= 0.0 { d_sqrt } else { -d_sqrt };
+                pearson_chi2 += pr * pr;
+
+                let wi = w_work[i];
+                let sc = ew * r;
+                let s2 = sc * sc;
+                if use_stack {
+                    for j in 0..p {
+                        let xa = row[j];
+                        let wxa = wi * xa;
+                        let sxa = s2 * xa;
+                        let x_r = &mut loc_x[j * 16..j * 16 + p];
+                        let m_r = &mut loc_m[j * 16..j * 16 + p];
+                        for ((dx, dm), &xb) in
+                            x_r[j..].iter_mut().zip(m_r[j..].iter_mut()).zip(&row[j..])
+                        {
+                            *dx += wxa * xb;
+                            *dm += sxa * xb;
+                        }
+                    }
+                } else {
+                    for a in 0..p {
+                        let xa = row[a];
+                        let wxa = wi * xa;
+                        let sxa = s2 * xa;
+                        let off = a * p;
+                        for b in a..p {
+                            let xb = row[b];
+                            xtwx_data[off + b] += wxa * xb;
+                            meat_data[off + b] += sxa * xb;
+                        }
+                    }
+                }
+            }
+            if use_stack {
+                for j in 0..p {
+                    for k in j..p {
+                        xtwx_data[j * p + k] = loc_x[j * 16 + k];
+                        meat_data[j * p + k] = loc_m[j * 16 + k];
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                let r = y_prop[i] - mu[i];
+                let v = variance_fn(&config.family, mu[i], nb_alpha);
+                let pr = eff_w[i].sqrt() * r / v.sqrt();
+                let d_i = eff_w[i] * unit_deviance(&config.family, y_prop[i], mu[i], nb_alpha);
+                let sign = if r >= 0.0 { 1.0 } else { -1.0 };
+                raw_residuals[i] = r;
+                pearson_residuals[i] = pr;
+                deviance_residuals[i] = sign * d_i.max(0.0).sqrt();
+                pearson_chi2 += pr * pr;
+
+                let wi = w_work[i];
+                let dmu = link_dmu_deta(link, eta[i], mu[i]);
+                let score_scale = eff_w[i] * r * dmu / v;
+                let s2 = score_scale * score_scale;
+                let row = &x.data[i * p..(i + 1) * p];
+                for a in 0..p {
+                    let xa = row[a];
+                    let wxa = wi * xa;
+                    let sxa = s2 * xa;
+                    let off = a * p;
+                    for b in a..p {
+                        let xb = row[b];
+                        xtwx_data[off + b] += wxa * xb;
+                        meat_data[off + b] += sxa * xb;
+                    }
+                }
+            }
+        }
+    } else {
+        let chunk_rows = n.div_ceil(n_threads);
+        let fam_ref = &config.family;
+        let mut chunk_results: Vec<(f64, Vec<f64>, Vec<f64>)> = Vec::with_capacity(n_threads);
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            let mut raw_rem = raw_residuals.as_mut_slice();
+            let mut pr_rem = pearson_residuals.as_mut_slice();
+            let mut dr_rem = deviance_residuals.as_mut_slice();
+            for t in 0..n_threads {
+                let start = t * chunk_rows;
+                if start >= n {
+                    break;
+                }
+                let end = ((t + 1) * chunk_rows).min(n);
+                let len = end - start;
+                let (raw_c, raw_r) = raw_rem.split_at_mut(len);
+                raw_rem = raw_r;
+                let (pr_c, pr_r) = pr_rem.split_at_mut(len);
+                pr_rem = pr_r;
+                let (dr_c, dr_r) = dr_rem.split_at_mut(len);
+                dr_rem = dr_r;
+
+                let x_slice = &x.data[start * p..end * p];
+                let y_slice = &y_prop[start..end];
+                let ew_slice = &eff_w[start..end];
+                let eta_slice = &eta[start..end];
+                let mu_slice = &mu[start..end];
+                let w_slice = &w_work[start..end];
+                handles.push(s.spawn(move || {
+                    let mut loc_x2 = 0.0;
+                    let mut loc_xtwx = vec![0.0; p * p];
+                    let mut loc_meat = vec![0.0; p * p];
+                    if is_binom_logit {
+                        let mut sx = [0.0_f64; 256];
+                        let mut sm = [0.0_f64; 256];
+                        let use_stack = p <= 16;
+                        for (idx, row) in x_slice.chunks_exact(p).enumerate().take(len) {
+                            let m = mu_slice[idx];
+                            let yi = y_slice[idx];
+                            let ew = ew_slice[idx];
+                            let r = yi - m;
+                            let v = (m * (1.0 - m)).max(1e-15);
+                            let pr = (ew / v).sqrt() * r;
+                            let d_unit = if yi == 0.0 {
+                                -2.0 * (1.0 - m).ln()
+                            } else if yi == 1.0 {
+                                -2.0 * m.ln()
+                            } else {
+                                unit_deviance(fam_ref, yi, m, nb_alpha)
+                            };
+                            raw_c[idx] = r;
+                            pr_c[idx] = pr;
+                            let ds = (ew * d_unit).max(0.0).sqrt();
+                            dr_c[idx] = if r >= 0.0 { ds } else { -ds };
+                            loc_x2 += pr * pr;
+
+                            let wi = w_slice[idx];
+                            let sc = ew * r;
+                            let s2 = sc * sc;
+                            if use_stack {
+                                for j in 0..p {
+                                    let xa = row[j];
+                                    let wxa = wi * xa;
+                                    let sxa = s2 * xa;
+                                    let xr = &mut sx[j * 16..j * 16 + p];
+                                    let mr = &mut sm[j * 16..j * 16 + p];
+                                    for ((dx, dm), &xb) in
+                                        xr[j..].iter_mut().zip(mr[j..].iter_mut()).zip(&row[j..])
+                                    {
+                                        *dx += wxa * xb;
+                                        *dm += sxa * xb;
+                                    }
+                                }
+                            } else {
+                                for a in 0..p {
+                                    let xa = row[a];
+                                    let wxa = wi * xa;
+                                    let sxa = s2 * xa;
+                                    let off = a * p;
+                                    for b in a..p {
+                                        let xb = row[b];
+                                        loc_xtwx[off + b] += wxa * xb;
+                                        loc_meat[off + b] += sxa * xb;
+                                    }
+                                }
+                            }
+                        }
+                        if use_stack {
+                            for j in 0..p {
+                                for k in j..p {
+                                    loc_xtwx[j * p + k] = sx[j * 16 + k];
+                                    loc_meat[j * p + k] = sm[j * 16 + k];
+                                }
+                            }
+                        }
+                    } else {
+                        for idx in 0..len {
+                            let r = y_slice[idx] - mu_slice[idx];
+                            let v = variance_fn(fam_ref, mu_slice[idx], nb_alpha);
+                            let pr = ew_slice[idx].sqrt() * r / v.sqrt();
+                            let d_i = ew_slice[idx]
+                                * unit_deviance(fam_ref, y_slice[idx], mu_slice[idx], nb_alpha);
+                            let sign = if r >= 0.0 { 1.0 } else { -1.0 };
+                            raw_c[idx] = r;
+                            pr_c[idx] = pr;
+                            dr_c[idx] = sign * d_i.max(0.0).sqrt();
+                            loc_x2 += pr * pr;
+
+                            let wi = w_slice[idx];
+                            let dmu = link_dmu_deta(link, eta_slice[idx], mu_slice[idx]);
+                            let score_scale = ew_slice[idx] * r * dmu / v;
+                            let s2 = score_scale * score_scale;
+                            let row = &x_slice[idx * p..(idx + 1) * p];
+                            for a in 0..p {
+                                let xa = row[a];
+                                let wxa = wi * xa;
+                                let sxa = s2 * xa;
+                                let off = a * p;
+                                for b in a..p {
+                                    let xb = row[b];
+                                    loc_xtwx[off + b] += wxa * xb;
+                                    loc_meat[off + b] += sxa * xb;
+                                }
+                            }
+                        }
+                    }
+                    (loc_x2, loc_xtwx, loc_meat)
+                }));
+            }
+            for h in handles {
+                if let Ok(res) = h.join() {
+                    chunk_results.push(res);
+                }
+            }
+        });
+        for (loc_x2, loc_x, loc_m) in &chunk_results {
+            pearson_chi2 += loc_x2;
+            for a in 0..p {
+                let off = a * p;
+                for b in a..p {
+                    xtwx.data[off + b] += loc_x[off + b];
+                    meat.data[off + b] += loc_m[off + b];
+                }
+            }
+        }
     }
+    for a in 0..p {
+        for b in (a + 1)..p {
+            xtwx.data[b * p + a] = xtwx.data[a * p + b];
+            meat.data[b * p + a] = meat.data[a * p + b];
+        }
+    }
+    let xtwx_inv = lu_inv(&xtwx)?;
 
     let disp_method = config.dispersion.unwrap_or(match config.family {
         Family::Binomial { .. } | Family::Poisson | Family::NegativeBinomial { .. } => {
@@ -1244,9 +1994,13 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
         DispersionMethod::Deviance => deviance / df_resid as f64,
         DispersionMethod::Mle => match config.family {
             Family::Gaussian | Family::InverseGaussian => {
-                deviance / prior_w.iter().sum::<f64>().max(1e-12)
+                let w_sum: f64 = config.weights.as_ref().map_or(n as f64, |w| w.iter().sum());
+                deviance / w_sum.max(1e-12)
             }
-            Family::Gamma => estimate_gamma_phi_mle(&y_prop, &mu, &prior_w)?,
+            Family::Gamma => {
+                let pw_slice = config.weights.as_deref().unwrap_or(&eff_w);
+                estimate_gamma_phi_mle(&y_prop, &mu, pw_slice)?
+            }
             Family::Tweedie { power } => {
                 let p_est = (pearson_chi2 / df_resid as f64).max(1e-6);
                 estimate_tweedie_phi_mle(&y_prop, &mu, &eff_w, power, p_est)?
@@ -1255,35 +2009,58 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
         },
     };
 
-    let xtwx = x.xtwx(&w_work)?;
-    let xtwx_inv = lu_inv(&xtwx)?;
+    // Fused pass 2: hat_diag and cooks_distance in a single cache-friendly pass
+    let p_phi = (p as f64) * dispersion.max(1e-15);
+    let mut hat_diag = vec![0.0; n];
+    let mut cooks_distance = vec![0.0; n];
+    if n_threads <= 1 {
+        for i in 0..n {
+            let row = &x.data[i * p..(i + 1) * p];
+            let h = (w_work[i] * quad_form_sym(&xtwx_inv, row)).clamp(0.0, 1.0);
+            hat_diag[i] = h;
+            let hc = h.min(1.0 - 1e-12);
+            let omh = 1.0 - hc;
+            let pr = pearson_residuals[i];
+            cooks_distance[i] = (pr * pr / p_phi) * (hc / (omh * omh));
+        }
+    } else {
+        let chunk_rows = n.div_ceil(n_threads);
+        let inv_ref = &xtwx_inv;
+        thread::scope(|s| {
+            let mut h_rem = hat_diag.as_mut_slice();
+            let mut c_rem = cooks_distance.as_mut_slice();
+            for t in 0..n_threads {
+                let start = t * chunk_rows;
+                if start >= n {
+                    break;
+                }
+                let end = ((t + 1) * chunk_rows).min(n);
+                let len = end - start;
+                let (h_c, h_r) = h_rem.split_at_mut(len);
+                h_rem = h_r;
+                let (c_c, c_r) = c_rem.split_at_mut(len);
+                c_rem = c_r;
+                let x_slice = &x.data[start * p..end * p];
+                let w_slice = &w_work[start..end];
+                let pr_slice = &pearson_residuals[start..end];
+                s.spawn(move || {
+                    for idx in 0..len {
+                        let row = &x_slice[idx * p..(idx + 1) * p];
+                        let h = (w_slice[idx] * quad_form_sym(inv_ref, row)).clamp(0.0, 1.0);
+                        h_c[idx] = h;
+                        let hc = h.min(1.0 - 1e-12);
+                        let omh = 1.0 - hc;
+                        let pr = pr_slice[idx];
+                        c_c[idx] = (pr * pr / p_phi) * (hc / (omh * omh));
+                    }
+                });
+            }
+        });
+    }
 
     let mut cov_model = Mat::zeros(p, p);
     for i in 0..(p * p) {
         cov_model.data[i] = dispersion * xtwx_inv.data[i];
-    }
-
-    // Hat diagonal & Huber-White robust meat
-    let mut hat_diag = Vec::with_capacity(n);
-    let mut meat = Mat::zeros(p, p);
-    for i in 0..n {
-        let row = x.row(i);
-        let inv_row = xtwx_inv.mul_vec(row)?;
-        hat_diag.push((w_work[i] * dot(row, &inv_row)).clamp(0.0, 1.0));
-        let dmu = link_dmu_deta(link, eta[i], mu[i]);
-        let v = variance_fn(&config.family, mu[i], nb_alpha);
-        let score_scale = eff_w[i] * (y_prop[i] - mu[i]) * dmu / v;
-        for (a, &xa) in row.iter().enumerate() {
-            let sa = score_scale * xa;
-            for (b, &xb) in row.iter().enumerate().skip(a) {
-                meat.add_assign(a, b, sa * score_scale * xb);
-            }
-        }
-    }
-    for a in 0..p {
-        for b in (a + 1)..p {
-            meat.set(b, a, meat.get(a, b));
-        }
     }
     let cov_robust = xtwx_inv.mul_mat(&meat)?.mul_mat(&xtwx_inv)?;
 
@@ -1302,16 +2079,31 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
 
     let null_deviance =
         compute_null_deviance(&config.family, &y_prop, &eff_w, &offset, link, nb_alpha);
-    let log_likelihood = compute_log_likelihood(&LlInputs {
-        family: &config.family,
-        y_raw: y,
-        y_prop: &y_prop,
-        mu: &mu,
-        prior_w: &prior_w,
-        eff_w: &eff_w,
-        phi: dispersion,
-        nb_alpha,
-    })?;
+    let log_likelihood = if matches!(config.family, Family::Binomial { trials: None })
+        && y.iter().all(|&yi| yi == 0.0 || yi == 1.0)
+    {
+        -0.5 * deviance
+    } else {
+        let owned_pw;
+        let pw_slice: &[f64] = match (&config.family, &config.weights) {
+            (_, Some(w)) => w.as_slice(),
+            (Family::Binomial { trials: Some(_) }, None) => {
+                owned_pw = vec![1.0; n];
+                &owned_pw
+            }
+            (_, None) => &eff_w,
+        };
+        compute_log_likelihood(&LlInputs {
+            family: &config.family,
+            y_raw: y,
+            y_prop: &y_prop,
+            mu: &mu,
+            prior_w: pw_slice,
+            eff_w: &eff_w,
+            phi: dispersion,
+            nb_alpha,
+        })?
+    };
 
     let k_params = p as f64
         + match config.family {
@@ -1341,6 +2133,7 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
         mu,
         working_weights: w_work,
         hat_diag,
+        cooks_distance,
         raw_residuals,
         pearson_residuals,
         deviance_residuals,
@@ -1357,6 +2150,8 @@ pub fn fit_glm(x: &Mat, y: &[f64], config: &GlmConfig) -> Result<GlmResult> {
             None
         },
         nb_alpha_se,
+        rank: p,
+        aliased: vec![false; p],
         df_resid: n.saturating_sub(p),
         n_obs: n,
         iterations,
@@ -1467,6 +2262,7 @@ pub fn glm_profile_likelihood_cis(
             nb_alpha,
             tol: 1e-11,
             max_iter: 150,
+            threads: 1,
         };
         let sub_out = run_irls(&irls_p, Some(&b_sub_init))?;
         let stat = match config.family {

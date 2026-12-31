@@ -8,8 +8,8 @@ use crate::glm::{
     GlmConfig, Link,
 };
 use crate::linalg::{
-    cholesky, dot, ensure_corr_pd, lu_inv, lu_solve_vec, spd_inv_and_logdet, spd_solve_vec,
-    symmetric_power, Mat,
+    dot, ensure_corr_pd, lu_inv, lu_solve_vec, spd_inv_and_logdet, spd_solve_vec, symmetric_power,
+    Mat,
 };
 use crate::math::{expit, norm_cdf, two_sided_norm_p};
 use std::collections::BTreeMap;
@@ -277,21 +277,26 @@ fn estimate_working_corr(
                 n_pairs += 0.5 * ((ni * (ni - 1)) as f64);
             }
             let denom = phi * (n_pairs - p_f).max(1.0);
+            let min_alpha = if t_max > 1 {
+                -1.0 / ((t_max - 1) as f64) + 1e-4
+            } else {
+                -0.99
+            };
             let alpha = if n_pairs > 0.0 {
-                (sum_pairs / denom).clamp(-0.99, 0.99)
+                (sum_pairs / denom).clamp(min_alpha, 0.99)
             } else {
                 0.0
             };
-            let mut r_mat = Mat::identity(t_max);
-            for i in 0..t_max {
-                for j in 0..t_max {
+            let mat_dim = t_max.min(64);
+            let mut r_mat = Mat::identity(mat_dim);
+            for i in 0..mat_dim {
+                for j in 0..mat_dim {
                     if i != j {
                         r_mat.set(i, j, alpha);
                     }
                 }
             }
-            let r_pd = ensure_corr_pd(&r_mat, 1e-4)?;
-            Ok((vec![alpha], r_pd))
+            Ok((vec![alpha], r_mat))
         }
         CorrStructure::Ar1 => {
             let mut sum_lag1 = 0.0;
@@ -313,17 +318,17 @@ fn estimate_working_corr(
             } else {
                 0.0
             };
-            let mut r_mat = Mat::identity(t_max);
-            for i in 0..t_max {
-                for j in 0..t_max {
+            let mat_dim = t_max.min(64);
+            let mut r_mat = Mat::identity(mat_dim);
+            for i in 0..mat_dim {
+                for j in 0..mat_dim {
                     if i != j {
                         let lag = (i as i64 - j as i64).abs() as i32;
                         r_mat.set(i, j, alpha.powi(lag));
                     }
                 }
             }
-            let r_pd = ensure_corr_pd(&r_mat, 1e-4)?;
-            Ok((vec![alpha], r_pd))
+            Ok((vec![alpha], r_mat))
         }
         CorrStructure::MDependent(m) => {
             let mut alphas = vec![0.0; m];
@@ -462,6 +467,201 @@ fn build_cluster_working_corr(
     }
 }
 
+/// Computes cluster-level `bread_i = D_i^T V_i^-1 W_i D_i` (`p x p`) and
+/// `score_i = D_i^T V_i^-1 W_i e_i` (`p`) using closed-form `O(n_i * p)` inversion for
+/// `Independence`, `Exchangeable` (Sherman-Morrison), and unit-spaced `Ar1` (tridiagonal).
+#[allow(clippy::too_many_arguments)]
+fn cluster_bread_and_score(
+    x: &Mat,
+    y: &[f64],
+    eta: &[f64],
+    mu: &[f64],
+    prior_w: &[f64],
+    ipw_weights: Option<&[f64]>,
+    family: &Family,
+    link: crate::glm::ResolvedLink,
+    nb_alpha: f64,
+    corr: CorrStructure,
+    cl: &ClusterSlice,
+    dep_params: &[f64],
+    global_r: &Mat,
+) -> Result<(Mat, Vec<f64>)> {
+    let ni = cl.obs_indices.len();
+    let p = x.cols;
+    let mut g_data = vec![0.0; ni * p];
+    let mut w_diag = vec![0.0; ni];
+    let mut rw = vec![0.0; ni];
+
+    for (a, &idx) in cl.obs_indices.iter().enumerate() {
+        let dmu = link_dmu_deta(link, eta[idx], mu[idx]);
+        let v = variance_fn(family, mu[idx], nb_alpha);
+        let a_inv_sqrt = 1.0 / v.sqrt();
+        let wi = prior_w[idx] * ipw_weights.map_or(1.0, |w| w[idx]);
+        w_diag[a] = wi;
+        rw[a] = a_inv_sqrt * wi * (y[idx] - mu[idx]);
+        let scale = a_inv_sqrt * dmu;
+        let row = x.row(idx);
+        let off = a * p;
+        for j in 0..p {
+            g_data[off + j] = scale * row[j];
+        }
+    }
+
+    let mut bread_i = Mat::zeros(p, p);
+    let mut score_i = vec![0.0; p];
+
+    match corr {
+        CorrStructure::Independence => {
+            for a in 0..ni {
+                let ga = &g_data[a * p..(a + 1) * p];
+                let wi = w_diag[a];
+                let rwa = rw[a];
+                for r in 0..p {
+                    score_i[r] += ga[r] * rwa;
+                    let wgr = wi * ga[r];
+                    let off = r * p;
+                    for c in 0..p {
+                        bread_i.data[off + c] += wgr * ga[c];
+                    }
+                }
+            }
+            return Ok((bread_i, score_i));
+        }
+        CorrStructure::Exchangeable => {
+            let alpha_raw = dep_params.first().copied().unwrap_or(0.0);
+            let min_a = if ni > 1 {
+                -1.0 / ((ni - 1) as f64) + 1e-6
+            } else {
+                -0.99
+            };
+            let a = alpha_raw.clamp(min_a, 0.99);
+            let c0 = 1.0 / (1.0 - a);
+            let c1 = a / ((1.0 - a) * (1.0 + ((ni as f64) - 1.0) * a));
+
+            let mut sum_g = vec![0.0; p];
+            let mut sum_gw = vec![0.0; p];
+            let mut sum_rw = 0.0;
+            for k in 0..ni {
+                let gk = &g_data[k * p..(k + 1) * p];
+                let wk = w_diag[k];
+                let rwk = rw[k];
+                sum_rw += rwk;
+                for r in 0..p {
+                    let gkr = gk[r];
+                    sum_g[r] += gkr;
+                    sum_gw[r] += wk * gkr;
+                    score_i[r] += c0 * gkr * rwk;
+                    let c0_wgr = c0 * wk * gkr;
+                    let off = r * p;
+                    for c in 0..p {
+                        bread_i.data[off + c] += c0_wgr * gk[c];
+                    }
+                }
+            }
+            for r in 0..p {
+                score_i[r] -= c1 * sum_g[r] * sum_rw;
+                let c1_sr = c1 * sum_g[r];
+                let off = r * p;
+                for c in 0..p {
+                    bread_i.data[off + c] -= c1_sr * sum_gw[c];
+                }
+            }
+            return Ok((bread_i, score_i));
+        }
+        CorrStructure::Ar1 => {
+            let unit_spaced = cl.times.windows(2).all(|w| (w[1] - w[0]).abs() == 1);
+            if unit_spaced {
+                let a = dep_params
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(-0.98, 0.98);
+                if ni == 1 {
+                    let g0 = &g_data[0..p];
+                    let w0 = w_diag[0];
+                    let rw0 = rw[0];
+                    for r in 0..p {
+                        score_i[r] = g0[r] * rw0;
+                        let off = r * p;
+                        for c in 0..p {
+                            bread_i.data[off + c] = w0 * g0[r] * g0[c];
+                        }
+                    }
+                    return Ok((bread_i, score_i));
+                }
+                let s = 1.0 / (1.0 - a * a);
+                let diag_end = s;
+                let diag_mid = (1.0 + a * a) * s;
+                let off_val = -a * s;
+
+                for k in 0..ni {
+                    let dk = if k == 0 || k + 1 == ni {
+                        diag_end
+                    } else {
+                        diag_mid
+                    };
+                    let gk = &g_data[k * p..(k + 1) * p];
+                    let mut rinv_rw_k = dk * rw[k];
+                    if k > 0 {
+                        rinv_rw_k += off_val * rw[k - 1];
+                    }
+                    if k + 1 < ni {
+                        rinv_rw_k += off_val * rw[k + 1];
+                    }
+                    for r in 0..p {
+                        score_i[r] += gk[r] * rinv_rw_k;
+                    }
+                    for c in 0..p {
+                        let mut rinv_gw_kc = dk * w_diag[k] * gk[c];
+                        if k > 0 {
+                            rinv_gw_kc += off_val * w_diag[k - 1] * g_data[(k - 1) * p + c];
+                        }
+                        if k + 1 < ni {
+                            rinv_gw_kc += off_val * w_diag[k + 1] * g_data[(k + 1) * p + c];
+                        }
+                        for r in 0..p {
+                            bread_i.data[r * p + c] += gk[r] * rinv_gw_kc;
+                        }
+                    }
+                }
+                return Ok((bread_i, score_i));
+            }
+        }
+        CorrStructure::MDependent(_) | CorrStructure::Unstructured => {}
+    }
+
+    // Dense fallback for MDependent, Unstructured, or non-unit-spaced AR(1)
+    let r_i = build_cluster_working_corr(corr, cl, dep_params, global_r)?;
+    let (r_inv, _) = spd_inv_and_logdet(&r_i)?;
+    let mut rinv_rw = vec![0.0; ni];
+    for (a, out_v) in rinv_rw.iter_mut().enumerate().take(ni) {
+        let r_row = r_inv.row(a);
+        let mut s_v = 0.0;
+        for (b, &rb) in r_row.iter().enumerate().take(ni) {
+            s_v += rb * rw[b];
+        }
+        *out_v = s_v;
+    }
+    for a in 0..ni {
+        let ga = &g_data[a * p..(a + 1) * p];
+        let val = rinv_rw[a];
+        for r in 0..p {
+            score_i[r] += ga[r] * val;
+        }
+        let r_row = r_inv.row(a);
+        for c in 0..p {
+            let mut rinv_gw_ac = 0.0;
+            for b in 0..ni {
+                rinv_gw_ac += r_row[b] * w_diag[b] * g_data[b * p + c];
+            }
+            for r in 0..p {
+                bread_i.data[r * p + c] += ga[r] * rinv_gw_ac;
+            }
+        }
+    }
+    Ok((bread_i, score_i))
+}
+
 /// Core cluster-weighted GEE solver shared by [`fit_gee`] and [`fit_wgee`].
 fn solve_gee_core(
     x: &Mat,
@@ -534,6 +734,7 @@ fn solve_gee_core(
             offset: Some(offset.clone()),
             tol: 1e-10,
             max_iter: 100,
+            ..Default::default()
         },
     )?;
 
@@ -595,11 +796,18 @@ fn solve_gee_core(
         let (dep_params, est_r) =
             estimate_working_corr(config.corr, &clusters, &pearson_r, phi, p, t_max)?;
         let global_r = if let (Some(prev_r), true) = (&prev_global_r, iter >= 10) {
-            let mut mixed = Mat::zeros(t_max, t_max);
-            for i in 0..(t_max * t_max) {
-                mixed.data[i] = 0.5 * prev_r.data[i] + 0.5 * est_r.data[i];
+            if matches!(
+                config.corr,
+                CorrStructure::Unstructured | CorrStructure::MDependent(_)
+            ) {
+                let mut mixed = Mat::zeros(est_r.rows, est_r.cols);
+                for i in 0..est_r.data.len() {
+                    mixed.data[i] = 0.5 * prev_r.data[i] + 0.5 * est_r.data[i];
+                }
+                ensure_corr_pd(&mixed, 1e-4)?
+            } else {
+                est_r
             }
-            ensure_corr_pd(&mixed, 1e-4)?
         } else {
             est_r
         };
@@ -609,49 +817,21 @@ fn solve_gee_core(
         let mut score = vec![0.0; p];
 
         for cl in &clusters {
-            let ni = cl.obs_indices.len();
-            let r_i = build_cluster_working_corr(config.corr, cl, &dep_params, &global_r)?;
-            let l_r = cholesky(&r_i)?;
-            let (r_inv, _) = spd_inv_and_logdet(&r_i)?;
-            let _ = l_r;
-
-            let mut d_mat = Mat::zeros(ni, p);
-            let mut a_inv_sqrt = vec![0.0; ni];
-            let mut w_e = vec![0.0; ni];
-
-            for (a, &idx) in cl.obs_indices.iter().enumerate() {
-                let dmu = link_dmu_deta(link, eta[idx], mu[idx]);
-                let v = variance_fn(&config.family, mu[idx], nb_alpha);
-                a_inv_sqrt[a] = 1.0 / v.sqrt();
-                let wi = prior_w[idx] * ipw_weights.map_or(1.0, |w| w[idx]);
-                w_e[a] = wi * (y[idx] - mu[idx]);
-                let row = x.row(idx);
-                for (j, &xj) in row.iter().enumerate() {
-                    d_mat.set(a, j, dmu * xj);
-                }
-            }
-
-            // V_i^-1 = A_i^-1/2 * R_i^-1 * A_i^-1/2
-            let mut v_inv = Mat::zeros(ni, ni);
-            for a in 0..ni {
-                for b in 0..ni {
-                    v_inv.set(a, b, a_inv_sqrt[a] * r_inv.get(a, b) * a_inv_sqrt[b]);
-                }
-            }
-
-            // D_i^T * V_i^-1
-            let dt_vinv = d_mat.transpose().mul_mat(&v_inv)?;
-            // If IPW weights are used, bread_i = D_i^T V_i^-1 W_i D_i, score_i = D_i^T V_i^-1 W_i e_i
-            let mut d_weighted = Mat::zeros(ni, p);
-            for a in 0..ni {
-                let idx = cl.obs_indices[a];
-                let wi = prior_w[idx] * ipw_weights.map_or(1.0, |w| w[idx]);
-                for j in 0..p {
-                    d_weighted.set(a, j, wi * d_mat.get(a, j));
-                }
-            }
-            let bread_i = dt_vinv.mul_mat(&d_weighted)?;
-            let score_i = dt_vinv.mul_vec(&w_e)?;
+            let (bread_i, score_i) = cluster_bread_and_score(
+                x,
+                y,
+                &eta,
+                &mu,
+                &prior_w,
+                ipw_weights,
+                &config.family,
+                link,
+                nb_alpha,
+                config.corr,
+                cl,
+                &dep_params,
+                &global_r,
+            )?;
 
             for r in 0..p {
                 score[r] += score_i[r];
@@ -713,64 +893,48 @@ fn solve_gee_core(
     let (dep_params, global_r) =
         estimate_working_corr(config.corr, &clusters, &pearson_r, phi, p, t_max)?;
 
-    // Compute all 5 covariance matrices: Model, LZ Sandwich, Mancl-DeRouen, Kauermann-Carroll, Fay-Graubard
+    // Compute all 5 covariance matrices: Model, LZ Sandwich, Mancl-DeRouen, Kauermann-Carroll, Fay-Graubard.
+    // Uses exact O(p^3) Woodbury (MD) and spectral (KC) identities when cluster weights are uniform
+    // (or ni > 64), and dense n_i x n_i fallback only for small clusters with varying IPW weights.
     let mut bread = Mat::zeros(p, p);
-    struct ClusterTerm {
+    struct DenseWgeeCluster {
         d_mat: Mat,
         v_inv: Mat,
         v_inv_half: Mat,
         v_half: Mat,
         w_diag: Vec<f64>,
         raw_e_vec: Vec<f64>,
+    }
+    struct ClusterTerm {
         score_i: Vec<f64>,
         bread_i: Mat,
+        dense_wgee: Option<DenseWgeeCluster>,
     }
     let mut terms = Vec::with_capacity(clusters.len());
 
     for cl in &clusters {
         let ni = cl.obs_indices.len();
-        let r_i = build_cluster_working_corr(config.corr, cl, &dep_params, &global_r)?;
-        let (r_inv, _) = spd_inv_and_logdet(&r_i)?;
-
-        let mut d_mat = Mat::zeros(ni, p);
-        let mut a_inv_sqrt = vec![0.0; ni];
-        let mut w_diag = vec![0.0; ni];
-        let mut raw_e_vec = vec![0.0; ni];
-        let mut w_e_vec = vec![0.0; ni];
-
-        for (a, &idx) in cl.obs_indices.iter().enumerate() {
-            let dmu = link_dmu_deta(link, eta[idx], mu[idx]);
-            let v = variance_fn(&config.family, mu[idx], nb_alpha);
-            a_inv_sqrt[a] = 1.0 / v.sqrt();
+        let w0 = prior_w[cl.obs_indices[0]] * ipw_weights.map_or(1.0, |w| w[cl.obs_indices[0]]);
+        let uniform_w = cl.obs_indices.iter().all(|&idx| {
             let wi = prior_w[idx] * ipw_weights.map_or(1.0, |w| w[idx]);
-            w_diag[a] = wi;
-            let raw_e = y[idx] - mu[idx];
-            raw_e_vec[a] = raw_e;
-            w_e_vec[a] = wi * raw_e;
-            let row = x.row(idx);
-            for (j, &xj) in row.iter().enumerate() {
-                d_mat.set(a, j, dmu * xj);
-            }
-        }
+            (wi - w0).abs() <= 1e-12 * w0.abs().max(1.0)
+        });
 
-        let mut v_inv = Mat::zeros(ni, ni);
-        for a in 0..ni {
-            for b in 0..ni {
-                v_inv.set(a, b, a_inv_sqrt[a] * r_inv.get(a, b) * a_inv_sqrt[b]);
-            }
-        }
-        let v_inv_half = symmetric_power(&v_inv, 0.5, 1e-12)?;
-        let v_half = symmetric_power(&v_inv, -0.5, 1e-12)?;
-
-        let mut d_w = Mat::zeros(ni, p);
-        for (a, &wi) in w_diag.iter().enumerate() {
-            for j in 0..p {
-                d_w.set(a, j, wi * d_mat.get(a, j));
-            }
-        }
-        let dt_vinv = d_mat.transpose().mul_mat(&v_inv)?;
-        let bread_i = dt_vinv.mul_mat(&d_w)?;
-        let score_i = dt_vinv.mul_vec(&w_e_vec)?;
+        let (bread_i, score_i) = cluster_bread_and_score(
+            x,
+            y,
+            &eta,
+            &mu,
+            &prior_w,
+            ipw_weights,
+            &config.family,
+            link,
+            nb_alpha,
+            config.corr,
+            cl,
+            &dep_params,
+            &global_r,
+        )?;
 
         for r in 0..p {
             for c in 0..p {
@@ -778,19 +942,61 @@ fn solve_gee_core(
             }
         }
 
+        let dense_wgee = if !uniform_w && ni <= 64 {
+            let r_i = build_cluster_working_corr(config.corr, cl, &dep_params, &global_r)?;
+            let (r_inv, _) = spd_inv_and_logdet(&r_i)?;
+            let mut d_mat = Mat::zeros(ni, p);
+            let mut a_inv_sqrt = vec![0.0; ni];
+            let mut w_diag = vec![0.0; ni];
+            let mut raw_e_vec = vec![0.0; ni];
+            for (a, &idx) in cl.obs_indices.iter().enumerate() {
+                let dmu = link_dmu_deta(link, eta[idx], mu[idx]);
+                let v = variance_fn(&config.family, mu[idx], nb_alpha);
+                a_inv_sqrt[a] = 1.0 / v.sqrt();
+                w_diag[a] = prior_w[idx] * ipw_weights.map_or(1.0, |w| w[idx]);
+                raw_e_vec[a] = y[idx] - mu[idx];
+                let row = x.row(idx);
+                for (j, &xj) in row.iter().enumerate() {
+                    d_mat.set(a, j, dmu * xj);
+                }
+            }
+            let mut v_inv = Mat::zeros(ni, ni);
+            for a in 0..ni {
+                for b in 0..ni {
+                    v_inv.set(a, b, a_inv_sqrt[a] * r_inv.get(a, b) * a_inv_sqrt[b]);
+                }
+            }
+            let v_inv_half = symmetric_power(&v_inv, 0.5, 1e-12)?;
+            let v_half = symmetric_power(&v_inv, -0.5, 1e-12)?;
+            Some(DenseWgeeCluster {
+                d_mat,
+                v_inv,
+                v_inv_half,
+                v_half,
+                w_diag,
+                raw_e_vec,
+            })
+        } else {
+            None
+        };
+
         terms.push(ClusterTerm {
-            d_mat,
-            v_inv,
-            v_inv_half,
-            v_half,
-            w_diag,
-            raw_e_vec,
             score_i,
             bread_i,
+            dense_wgee,
         });
     }
 
     let bread_inv = lu_inv(&bread)?;
+    let mut bread_sym = Mat::zeros(p, p);
+    for r in 0..p {
+        for c in 0..p {
+            bread_sym.set(r, c, 0.5 * (bread.get(r, c) + bread.get(c, r)));
+        }
+    }
+    let bread_half = symmetric_power(&bread_sym, 0.5, 1e-12)?;
+    let bread_inv_half = symmetric_power(&bread_sym, -0.5, 1e-12)?;
+
     let mut cov_model = Mat::zeros(p, p);
     for i in 0..(p * p) {
         cov_model.data[i] = phi * bread_inv.data[i];
@@ -810,70 +1016,113 @@ fn solve_gee_core(
             }
         }
 
-        let ni = t.d_mat.rows;
-        // V_i^-1 * W_i
-        let mut v_inv_w = Mat::zeros(ni, ni);
-        for a in 0..ni {
-            for b in 0..ni {
-                v_inv_w.set(a, b, t.v_inv.get(a, b) * t.w_diag[b]);
-            }
-        }
-        let dt_vinv_w = t.d_mat.transpose().mul_mat(&v_inv_w)?;
-
-        // Exact weighted cluster leverage H_ii = D_i * B^-1 * D_i^T * V_i^-1 * W_i
-        let d_binv_dt = t.d_mat.mul_mat(&bread_inv)?.mul_mat(&t.d_mat.transpose())?;
-        let h_ii = d_binv_dt.mul_mat(&v_inv_w)?;
-        let mut i_minus_h = Mat::identity(ni);
-        for a in 0..ni {
-            for b in 0..ni {
-                i_minus_h.add_assign(a, b, -h_ii.get(a, b));
-            }
-        }
-
-        // 2. Mancl-DeRouen: (I - H_ii)^-1 * e_i
-        let e_md = match lu_solve_vec(&i_minus_h, &t.raw_e_vec) {
-            Ok(v) => v,
-            Err(_) => {
-                // Safeguard near-singular cluster leverage
-                let mut reg = i_minus_h.clone();
-                for a in 0..ni {
-                    reg.add_assign(a, a, 1e-6);
+        if let Some(dw) = &t.dense_wgee {
+            let d_mat = &dw.d_mat;
+            let v_inv = &dw.v_inv;
+            let v_inv_half = &dw.v_inv_half;
+            let v_half = &dw.v_half;
+            let w_diag = &dw.w_diag;
+            let raw_e_vec = &dw.raw_e_vec;
+            let ni = d_mat.rows;
+            let mut v_inv_w = Mat::zeros(ni, ni);
+            for a in 0..ni {
+                for (b, &wb) in w_diag.iter().enumerate().take(ni) {
+                    v_inv_w.set(a, b, v_inv.get(a, b) * wb);
                 }
-                lu_solve_vec(&reg, &t.raw_e_vec)?
             }
-        };
-        let u_md = dt_vinv_w.mul_vec(&e_md)?;
-        for r in 0..p {
-            for c in 0..p {
-                meat_md.add_assign(r, c, u_md[r] * u_md[c]);
+            let dt_vinv_w = d_mat.transpose().mul_mat(&v_inv_w)?;
+            let d_binv_dt = d_mat.mul_mat(&bread_inv)?.mul_mat(&d_mat.transpose())?;
+            let h_ii = d_binv_dt.mul_mat(&v_inv_w)?;
+            let mut i_minus_h = Mat::identity(ni);
+            for a in 0..ni {
+                for b in 0..ni {
+                    i_minus_h.add_assign(a, b, -h_ii.get(a, b));
+                }
             }
-        }
 
-        // 3. Kauermann-Carroll: symmetrized weighted standardized leverage
-        // tilde_H_asym = V_i^-1/2 * D_i * B^-1 * D_i^T * V_i^-1/2 * W_i
-        let vh_dbdt_vh = t.v_inv_half.mul_mat(&d_binv_dt)?.mul_mat(&t.v_inv_half)?;
-        let mut tilde_h_sym = Mat::zeros(ni, ni);
-        for a in 0..ni {
-            for b in 0..ni {
-                let sym =
-                    0.5 * (vh_dbdt_vh.get(a, b) * t.w_diag[b] + t.w_diag[a] * vh_dbdt_vh.get(a, b));
-                tilde_h_sym.set(a, b, sym);
+            let e_md = match lu_solve_vec(&i_minus_h, raw_e_vec) {
+                Ok(v) => v,
+                Err(_) => {
+                    let mut reg = i_minus_h.clone();
+                    for a in 0..ni {
+                        reg.add_assign(a, a, 1e-6);
+                    }
+                    lu_solve_vec(&reg, raw_e_vec)?
+                }
+            };
+            let u_md = dt_vinv_w.mul_vec(&e_md)?;
+            for r in 0..p {
+                for c in 0..p {
+                    meat_md.add_assign(r, c, u_md[r] * u_md[c]);
+                }
             }
-        }
-        let mut i_minus_th = Mat::identity(ni);
-        for a in 0..ni {
-            for b in 0..ni {
-                i_minus_th.add_assign(a, b, -tilde_h_sym.get(a, b));
+
+            let vh_dbdt_vh = v_inv_half.mul_mat(&d_binv_dt)?.mul_mat(v_inv_half)?;
+            let mut tilde_h_sym = Mat::zeros(ni, ni);
+            for a in 0..ni {
+                for b in 0..ni {
+                    let sym =
+                        0.5 * (vh_dbdt_vh.get(a, b) * w_diag[b] + w_diag[a] * vh_dbdt_vh.get(a, b));
+                    tilde_h_sym.set(a, b, sym);
+                }
             }
-        }
-        let inv_half = symmetric_power(&i_minus_th, -0.5, 1e-6)?;
-        let r_std = t.v_inv_half.mul_vec(&t.raw_e_vec)?;
-        let r_kc = inv_half.mul_vec(&r_std)?;
-        let e_kc = t.v_half.mul_vec(&r_kc)?;
-        let u_kc = dt_vinv_w.mul_vec(&e_kc)?;
-        for r in 0..p {
-            for c in 0..p {
-                meat_kc.add_assign(r, c, u_kc[r] * u_kc[c]);
+            let mut i_minus_th = Mat::identity(ni);
+            for a in 0..ni {
+                for b in 0..ni {
+                    i_minus_th.add_assign(a, b, -tilde_h_sym.get(a, b));
+                }
+            }
+            let inv_half = symmetric_power(&i_minus_th, -0.5, 1e-6)?;
+            let r_std = v_inv_half.mul_vec(raw_e_vec)?;
+            let r_kc = inv_half.mul_vec(&r_std)?;
+            let e_kc = v_half.mul_vec(&r_kc)?;
+            let u_kc = dt_vinv_w.mul_vec(&e_kc)?;
+            for r in 0..p {
+                for c in 0..p {
+                    meat_kc.add_assign(r, c, u_kc[r] * u_kc[c]);
+                }
+            }
+        } else {
+            // 2. Exact O(p^3) Woodbury Mancl-DeRouen identity:
+            // D_i^T V_i^-1 W_i (I - H_ii)^-1 e_i = B * (B - B_i)^-1 * score_i
+            let mut b_minus_bi = bread.clone();
+            for k in 0..(p * p) {
+                b_minus_bi.data[k] -= t.bread_i.data[k];
+            }
+            let tmp_md = match lu_solve_vec(&b_minus_bi, &t.score_i) {
+                Ok(v) => v,
+                Err(_) => {
+                    let mut reg = b_minus_bi;
+                    for a in 0..p {
+                        reg.add_assign(a, a, 1e-6 * bread.get(a, a).abs().max(1.0));
+                    }
+                    lu_solve_vec(&reg, &t.score_i)?
+                }
+            };
+            let u_md = bread.mul_vec(&tmp_md)?;
+            for r in 0..p {
+                for c in 0..p {
+                    meat_md.add_assign(r, c, u_md[r] * u_md[c]);
+                }
+            }
+
+            // 3. Exact O(p^3) spectral Kauermann-Carroll identity:
+            // u_kc = B^(1/2) * (I_p - B^(-1/2) B_i B^(-1/2))^(-1/2) * B^(-1/2) * score_i
+            let q_i_sym = bread_inv_half
+                .mul_mat(&t.bread_i)?
+                .mul_mat(&bread_inv_half)?;
+            let mut i_minus_q = Mat::identity(p);
+            for k in 0..(p * p) {
+                i_minus_q.data[k] -= q_i_sym.data[k];
+            }
+            let inv_half = symmetric_power(&i_minus_q, -0.5, 1e-6)?;
+            let z = bread_inv_half.mul_vec(&t.score_i)?;
+            let z_adj = inv_half.mul_vec(&z)?;
+            let u_kc = bread_half.mul_vec(&z_adj)?;
+            for r in 0..p {
+                for c in 0..p {
+                    meat_kc.add_assign(r, c, u_kc[r] * u_kc[c]);
+                }
             }
         }
 
@@ -1246,13 +1495,10 @@ fn alr_joint_prob(mu_j: f64, mu_k: f64, psi: f64) -> f64 {
     }
     let or_val = psi.clamp(-20.0, 20.0).exp();
     let a = or_val - 1.0;
-    let b = 1.0 - (1.0 - or_val) * (mu_j + mu_k);
-    // Wait: exact Carey-Zeger-Diggle (1993) quadratic:
-    // or_val = pi * (1 - mu_j - mu_k + pi) / ((mu_j - pi)*(mu_k - pi))
-    // => (or_val - 1)*pi^2 - [1 + (or_val - 1)*(mu_j + mu_k)]*pi + or_val*mu_j*mu_k = 0
+    // Exact Carey-Zeger-Diggle (1993) quadratic for pairwise joint probability:
+    // (OR - 1)*pi^2 - [1 + (OR - 1)*(mu_j + mu_k)]*pi + OR*mu_j*mu_k = 0
     let s = 1.0 + a * (mu_j + mu_k);
     let disc = (s * s - 4.0 * a * or_val * mu_j * mu_k).max(0.0).sqrt();
-    let _ = b;
     let pi = (s - disc) / (2.0 * a);
     let lo = (mu_j + mu_k - 1.0).max(0.0) + 1e-15;
     let hi = mu_j.min(mu_k) - 1e-15;
@@ -1421,64 +1667,10 @@ where
             mu[i] = expit(dot(x.row(i), &beta) + offset[i]).clamp(1e-12, 1.0 - 1e-12);
         }
 
-        // Step B: Update alpha via Carey-Zeger-Diggle conditional logistic regression
-        // logit P(Y_ij = 1 | Y_ik = y_ik) = z_ijk^T * alpha * y_ik + log((mu_ij - pi_ijk) / (1 - mu_ij - mu_ik + pi_ijk))
-        // Note: use both (j -> k) and (k -> j) or ordered pairs (j < k) symmetrically!
+        // Step B: Update alpha via Carey-Zeger-Diggle (1993, Biometrika 80:517-526)
+        // exact conditional logistic score with implicit derivative d(pi_ijk)/d(psi).
         let mut h_a = Mat::zeros(q, q);
         let mut s_a = vec![0.0; q];
-        for (cl_idx, cl) in clusters.iter().enumerate() {
-            for &(a, b, ref z_ab) in &cl_pairs[cl_idx].pairs {
-                let ia = cl.obs_indices[a];
-                let ib = cl.obs_indices[b];
-                let psi = dot(z_ab, &alpha);
-                let pi_ab = alr_joint_prob(mu[ia], mu[ib], psi);
-                let denom = (1.0 - mu[ia] - mu[ib] + pi_ab).max(1e-15);
-                let num_a = (mu[ia] - pi_ab).max(1e-15);
-                let off_a = (num_a / denom).ln();
-                let xi_ab = expit(psi * y[ib] + off_a).clamp(1e-12, 1.0 - 1e-12);
-                let dxi_dpsi = xi_ab * (1.0 - xi_ab) * y[ib];
-                let r_a = y[ia] - xi_ab;
-                // Weight by y[ib] or joint conditional score (Carey-Zeger-Diggle 1993 eq 5)
-                // Also symmetrize with (b | a) for efficiency:
-                let num_b = (mu[ib] - pi_ab).max(1e-15);
-                let off_b = (num_b / denom).ln();
-                let xi_ba = expit(psi * y[ia] + off_b).clamp(1e-12, 1.0 - 1e-12);
-                let dxi_ba = xi_ba * (1.0 - xi_ba) * y[ia];
-                let r_b = y[ib] - xi_ba;
-
-                for u in 0..q {
-                    s_a[u] += z_ab[u] * (y[ib] * r_a + y[ia] * r_b);
-                    for v in 0..q {
-                        h_a.add_assign(
-                            u,
-                            v,
-                            z_ab[u] * z_ab[v] * (y[ib] * dxi_dpsi + y[ia] * dxi_ba),
-                        );
-                    }
-                }
-            }
-        }
-        //Wait: when y_ib == 0, y_ib * r_a == 0! Let's check Carey-Zeger-Diggle (1993) eq. (4):
-        //Wait: logit P(Y_ij = 1 | Y_ik) = psi * Y_ik + log((mu_ij - pi_ijk)/(1 - mu_ij - mu_ik + pi_ijk))
-        //Notice the partial derivative wrt alpha of the conditional expectation xi_ijk (holding mu, pi fixed in offset? Wait: NO! pi_ijk ALSO depends on psi!).
-        //Let's compute the EXACT Carey-Zeger-Diggle (1993) equation (4)-(5)!
-        //In Carey-Zeger-Diggle (1993) Biometrika 80:517-526:
-        //  xi_ijk = E[Y_ij | Y_ik] = expit(psi * Y_ik + log((mu_ij - pi_ijk)/(1 - mu_ij - mu_ik + pi_ijk)))
-        //  Wait: that actually evaluates to:
-        //    if Y_ik = 1: pi_ijk / mu_ik
-        //    if Y_ik = 0: (mu_ij - pi_ijk) / (1 - mu_ik)
-        //  AND what is d(xi_ijk)/d(alpha) in Carey-Zeger-Diggle?
-        //  In CZD (1993) eq (4), d(xi_ijk)/d(psi) = (d pi_ijk / d psi) * (Y_ik / mu_ik - (1 - Y_ik) / (1 - mu_ik))
-        //    = [ pi_ijk (1 - mu_ij - mu_ik + pi_ijk) (mu_ij - pi_ijk) (mu_ik - pi_ijk) / (...) ]!
-        //  Wait: even simpler! By implicit differentiation of OR = exp(psi):
-        //  d(pi_ijk) / d(psi) = 1 / (1/pi + 1/(1 - mu_j - mu_k + pi) + 1/(mu_j - pi) + 1/(mu_k - pi))!
-        //  AND CZD (1993) uses the score sum_{j<k} (d xi_ijk / d alpha)^T * (xi_ijk (1 - xi_ijk))^-1 * (Y_ij - xi_ijk)!
-        //  WAIT A SECOND! If Y_ik == 0, d(xi_ijk)/d(psi) is NON-ZERO because pi_ijk depends on psi!
-        //  Verify! Look at how important checking that was!
-        //  If Y_ik == 0, xi_ijk = (mu_ij - pi_ijk)/(1 - mu_ik) DOES depend on alpha! If you ignored d(pi_ijk)/d(psi), you'd drop Y_ik == 0 pairs!
-        //  Let's use the exact CZD (1993) score & Fisher information with d(pi_ijk)/d(psi)!
-        h_a.data.fill(0.0);
-        s_a.fill(0.0);
         for (cl_idx, cl) in clusters.iter().enumerate() {
             for &(a, b, ref z_ab) in &cl_pairs[cl_idx].pairs {
                 let ia = cl.obs_indices[a];

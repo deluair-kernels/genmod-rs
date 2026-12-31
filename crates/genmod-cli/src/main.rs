@@ -4,12 +4,13 @@
 #![warn(missing_docs)]
 
 use genmod_core::{
-    delong_roc_test, firth_profile_likelihood_cis, fit_alr, fit_exact_logistic, fit_firth_logistic,
-    fit_gee, fit_glm, fit_multinomial_logit, fit_ordinal_logit, fit_wgee, fit_zero_inflated,
-    glm_profile_likelihood_cis, AlrConfig, CorrStructure, DispersionMethod, ExactLogisticConfig,
-    Family, FirthConfig, GeeConfig, GenmodError, GlmConfig, JsonValue, Link, Mat,
-    MultinomialConfig, OrdinalConfig, Result, WgeeWeights, ZeroInflatedConfig, ZeroInflatedKind,
-    ZeroLink,
+    binary_fit_metrics, compute_glm_vcov, delong_roc_test, firth_profile_likelihood_cis, fit_alr,
+    fit_exact_logistic, fit_firth_logistic, fit_gee, fit_glm, fit_multinomial_logit,
+    fit_ordinal_logit, fit_wgee, fit_zero_inflated, glm_profile_likelihood_cis,
+    hosmer_lemeshow_test, AlrConfig, CorrStructure, CsvExtractSpec, CsvTable, DispersionMethod,
+    ExactLogisticConfig, Family, FirthConfig, GeeConfig, GenmodError, GlmConfig, JsonValue, Link,
+    Mat, MultinomialConfig, OrdinalConfig, Result, VcovSpec, WgeeWeights, ZeroInflatedConfig,
+    ZeroInflatedKind, ZeroLink,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -205,6 +206,11 @@ fn handle_glm(root: &JsonValue) -> Result<JsonValue> {
             .get("max_iter")
             .and_then(|v| v.as_usize())
             .unwrap_or(200),
+        threads: root.get("threads").and_then(|v| v.as_usize()).unwrap_or(1),
+        allow_rank_deficient: root
+            .get("allow_rank_deficient")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
     };
     let res = fit_glm(&x, &y, &cfg)?;
     let mut out = BTreeMap::new();
@@ -237,11 +243,75 @@ fn handle_glm(root: &JsonValue) -> Result<JsonValue> {
     out.insert("bic".to_string(), JsonValue::Number(res.bic));
     out.insert("nb_alpha".to_string(), to_json_opt_num(res.nb_alpha));
     out.insert("nb_alpha_se".to_string(), to_json_opt_num(res.nb_alpha_se));
+    out.insert("rank".to_string(), JsonValue::Number(res.rank as f64));
+    out.insert(
+        "aliased".to_string(),
+        JsonValue::Array(res.aliased.iter().map(|&b| JsonValue::Bool(b)).collect()),
+    );
     out.insert(
         "iterations".to_string(),
         JsonValue::Number(res.iterations as f64),
     );
     out.insert("converged".to_string(), JsonValue::Bool(res.converged));
+
+    if let Some(vcov_str) = root.get("vcov").and_then(|v| v.as_str()) {
+        let spec = match vcov_str.to_ascii_lowercase().as_str() {
+            "model" => VcovSpec::Model,
+            "hc0" => VcovSpec::Hc0,
+            "hc1" => VcovSpec::Hc1,
+            "hc2" => VcovSpec::Hc2,
+            "hc3" => VcovSpec::Hc3,
+            "crv1" => VcovSpec::Crv1(parse_i64_vec(root, "cluster_ids")?),
+            "crv2" => VcovSpec::Crv2(parse_i64_vec(root, "cluster_ids")?),
+            "crv3" => VcovSpec::Crv3(parse_i64_vec(root, "cluster_ids")?),
+            "hac" => VcovSpec::Hac {
+                max_lag: root.get("hac_lag").and_then(|v| v.as_usize()),
+            },
+            other => {
+                return Err(GenmodError::InvalidInput(format!(
+                    "unknown vcov estimator '{other}'"
+                )));
+            }
+        };
+        let vr = compute_glm_vcov(&x, &y, &cfg, &res, &spec)?;
+        out.insert(
+            "vcov_std_errors".to_string(),
+            to_json_num_vec(&vr.std_errors),
+        );
+        out.insert("vcov_z_stats".to_string(), to_json_num_vec(&vr.z_stats));
+        out.insert("vcov_p_values".to_string(), to_json_num_vec(&vr.p_values));
+        out.insert("vcov_matrix".to_string(), to_json_mat(&vr.cov));
+    }
+
+    if matches!(cfg.family, Family::Binomial { trials: None })
+        && root
+            .get("diagnostics")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        if let Ok(hl) = hosmer_lemeshow_test(&y, &res.mu, 10) {
+            let mut hlm = BTreeMap::new();
+            hlm.insert("chi2".to_string(), JsonValue::Number(hl.chi2));
+            hlm.insert("df".to_string(), JsonValue::Number(hl.df as f64));
+            hlm.insert("p_value".to_string(), JsonValue::Number(hl.p_value));
+            out.insert("hosmer_lemeshow".to_string(), JsonValue::Object(hlm));
+        }
+        if let Ok(bm) = binary_fit_metrics(&y, &res.mu, res.log_likelihood) {
+            let mut bmm = BTreeMap::new();
+            bmm.insert("brier_score".to_string(), JsonValue::Number(bm.brier_score));
+            bmm.insert("mcfadden_r2".to_string(), JsonValue::Number(bm.mcfadden_r2));
+            bmm.insert(
+                "cox_snell_r2".to_string(),
+                JsonValue::Number(bm.cox_snell_r2),
+            );
+            bmm.insert(
+                "nagelkerke_r2".to_string(),
+                JsonValue::Number(bm.nagelkerke_r2),
+            );
+            bmm.insert("c_statistic".to_string(), JsonValue::Number(bm.c_statistic));
+            out.insert("binary_metrics".to_string(), JsonValue::Object(bmm));
+        }
+    }
 
     if root
         .get("profile_ci")
@@ -788,29 +858,149 @@ fn handle_delong(root: &JsonValue) -> Result<JsonValue> {
     Ok(JsonValue::Object(out))
 }
 
+fn build_json_from_csv(args: &[String]) -> Result<JsonValue> {
+    let mut csv_path: Option<String> = None;
+    let mut y_col: Option<String> = None;
+    let mut x_cols: Vec<String> = Vec::new();
+    let mut cluster_col: Option<String> = None;
+    let mut time_col: Option<String> = None;
+    let mut weights_col: Option<String> = None;
+    let mut offset_col: Option<String> = None;
+    let mut family: Option<String> = None;
+    let mut link: Option<String> = None;
+    let mut corr: Option<String> = None;
+    let mut vcov: Option<String> = None;
+    let mut threads: Option<usize> = None;
+    let mut add_intercept = true;
+    let mut diagnostics = false;
+
+    let mut idx = 2;
+    while idx < args.len() {
+        let next_v = |i: &mut usize, flag: &str| -> Result<String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| GenmodError::InvalidInput(format!("{flag} requires a value")))
+        };
+        match args[idx].as_str() {
+            "--csv" => csv_path = Some(next_v(&mut idx, "--csv")?),
+            "--y" => y_col = Some(next_v(&mut idx, "--y")?),
+            "--x" => {
+                let raw = next_v(&mut idx, "--x")?;
+                x_cols = raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "--cluster" => cluster_col = Some(next_v(&mut idx, "--cluster")?),
+            "--time" => time_col = Some(next_v(&mut idx, "--time")?),
+            "--weights" => weights_col = Some(next_v(&mut idx, "--weights")?),
+            "--offset" => offset_col = Some(next_v(&mut idx, "--offset")?),
+            "--family" => family = Some(next_v(&mut idx, "--family")?),
+            "--link" => link = Some(next_v(&mut idx, "--link")?),
+            "--corr" => corr = Some(next_v(&mut idx, "--corr")?),
+            "--vcov" => vcov = Some(next_v(&mut idx, "--vcov")?),
+            "--threads" => {
+                let t = next_v(&mut idx, "--threads")?
+                    .parse::<usize>()
+                    .map_err(|_| {
+                        GenmodError::InvalidInput("--threads must be integer".to_string())
+                    })?;
+                threads = Some(t);
+            }
+            "--no-intercept" => add_intercept = false,
+            "--diagnostics" => diagnostics = true,
+            "--output" | "-o" => {
+                idx += 1;
+            }
+            other => {
+                return Err(GenmodError::InvalidInput(format!(
+                    "unknown CSV argument '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let path = csv_path
+        .ok_or_else(|| GenmodError::InvalidInput("--csv <path> is required".to_string()))?;
+    let y_name =
+        y_col.ok_or_else(|| GenmodError::InvalidInput("--y <col> is required".to_string()))?;
+    let ext = CsvTable::extract_from_path(
+        &path,
+        &CsvExtractSpec {
+            y_col: &y_name,
+            x_cols: &x_cols,
+            add_intercept,
+            cluster_col: cluster_col.as_deref(),
+            time_col: time_col.as_deref(),
+            weights_col: weights_col.as_deref(),
+            offset_col: offset_col.as_deref(),
+        },
+    )?;
+
+    let mut root = BTreeMap::new();
+    root.insert("x".to_string(), to_json_mat(&ext.x));
+    root.insert("y".to_string(), to_json_num_vec(&ext.y));
+    if let Some(cids) = &ext.cluster_ids {
+        root.insert(
+            "cluster_ids".to_string(),
+            JsonValue::Array(cids.iter().map(|&c| JsonValue::Number(c as f64)).collect()),
+        );
+    }
+    if let Some(ts) = &ext.time {
+        root.insert(
+            "time".to_string(),
+            JsonValue::Array(ts.iter().map(|&t| JsonValue::Number(t as f64)).collect()),
+        );
+    }
+    if let Some(w) = &ext.weights {
+        root.insert("weights".to_string(), to_json_num_vec(w));
+    }
+    if let Some(o) = &ext.offset {
+        root.insert("offset".to_string(), to_json_num_vec(o));
+    }
+    if let Some(f) = family {
+        root.insert("family".to_string(), JsonValue::String(f));
+    }
+    if let Some(l) = link {
+        root.insert("link".to_string(), JsonValue::String(l));
+    }
+    if let Some(c) = corr {
+        root.insert("corr".to_string(), JsonValue::String(c));
+    }
+    if let Some(v) = vcov {
+        root.insert("vcov".to_string(), JsonValue::String(v));
+    }
+    if let Some(t) = threads {
+        root.insert("threads".to_string(), JsonValue::Number(t as f64));
+    }
+    if diagnostics {
+        root.insert("diagnostics".to_string(), JsonValue::Bool(true));
+    }
+    root.insert(
+        "n_dropped_missing".to_string(),
+        JsonValue::Number(ext.n_dropped_missing as f64),
+    );
+    Ok(JsonValue::Object(root))
+}
+
 fn run_cli() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         return Err(GenmodError::InvalidInput(
-            "usage: genmod <glm|zero-inflated|gee|alr|wgee|firth|exact-logistic|ordinal|multinomial|delong> --input <path|-> [--output <path>]".to_string(),
+            "usage: genmod <glm|zero-inflated|gee|alr|wgee|firth|exact-logistic|ordinal|multinomial|delong> (--input <path|-> | --csv <path> --y <col> --x <c1,c2,...>) [--output <path>]".to_string(),
         ));
     }
     let subcmd = args[1].as_str();
-    let mut input_path: Option<String> = None;
+    let has_csv = args.iter().skip(2).any(|a| a == "--csv");
     let mut output_path: Option<String> = None;
-    let mut idx = 2;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--input" | "-i" => {
-                idx += 1;
-                if idx >= args.len() {
-                    return Err(GenmodError::InvalidInput(
-                        "--input requires a path".to_string(),
-                    ));
-                }
-                input_path = Some(args[idx].clone());
-            }
-            "--output" | "-o" => {
+
+    let root = if has_csv {
+        let mut idx = 2;
+        while idx < args.len() {
+            if args[idx] == "--output" || args[idx] == "-o" {
                 idx += 1;
                 if idx >= args.len() {
                     return Err(GenmodError::InvalidInput(
@@ -819,28 +1009,54 @@ fn run_cli() -> Result<()> {
                 }
                 output_path = Some(args[idx].clone());
             }
-            other => {
-                return Err(GenmodError::InvalidInput(format!(
-                    "unknown argument '{other}'"
-                )));
+            idx += 1;
+        }
+        build_json_from_csv(&args)?
+    } else {
+        let mut input_path: Option<String> = None;
+        let mut idx = 2;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--input" | "-i" => {
+                    idx += 1;
+                    if idx >= args.len() {
+                        return Err(GenmodError::InvalidInput(
+                            "--input requires a path".to_string(),
+                        ));
+                    }
+                    input_path = Some(args[idx].clone());
+                }
+                "--output" | "-o" => {
+                    idx += 1;
+                    if idx >= args.len() {
+                        return Err(GenmodError::InvalidInput(
+                            "--output requires a path".to_string(),
+                        ));
+                    }
+                    output_path = Some(args[idx].clone());
+                }
+                other => {
+                    return Err(GenmodError::InvalidInput(format!(
+                        "unknown argument '{other}'"
+                    )));
+                }
             }
+            idx += 1;
         }
-        idx += 1;
-    }
 
-    let raw_in = match input_path.as_deref() {
-        None | Some("-") => {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| GenmodError::InvalidInput(format!("stdin read error: {e}")))?;
-            buf
-        }
-        Some(path) => fs::read_to_string(path)
-            .map_err(|e| GenmodError::InvalidInput(format!("failed to read {path}: {e}")))?,
+        let raw_in = match input_path.as_deref() {
+            None | Some("-") => {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| GenmodError::InvalidInput(format!("stdin read error: {e}")))?;
+                buf
+            }
+            Some(path) => fs::read_to_string(path)
+                .map_err(|e| GenmodError::InvalidInput(format!("failed to read {path}: {e}")))?,
+        };
+        JsonValue::parse(&raw_in)?
     };
-
-    let root = JsonValue::parse(&raw_in)?;
     let result_json = match subcmd {
         "glm" => handle_glm(&root)?,
         "zero-inflated" | "zi" => handle_zero_inflated(&root)?,

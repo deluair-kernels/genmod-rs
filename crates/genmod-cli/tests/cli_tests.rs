@@ -86,3 +86,77 @@ fn test_cli_subcommands_roundtrip() {
         .expect("exec");
     assert!(!bad.status.success());
 }
+
+#[test]
+fn test_cli_csv_real_empirical_data_and_vcov() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repo root");
+    let fed_csv = root.join("data").join("fed_chgdel_quarterly.csv");
+    let sipp_csv = root.join("data").join("sipp1991_401k.csv");
+
+    let bin = env!("CARGO_BIN_EXE_genmod");
+    let out_fed = Command::new(bin)
+        .args([
+            "glm",
+            "--csv",
+            fed_csv.to_str().expect("path"),
+            "--y",
+            "chg_total",
+            "--x",
+            "del_total,del_cre,del_ci",
+            "--family",
+            "gaussian",
+            "--vcov",
+            "hac",
+        ])
+        .output()
+        .expect("run genmod csv fed");
+    assert!(
+        out_fed.status.success(),
+        "genmod csv fed failed: {}",
+        String::from_utf8_lossy(&out_fed.stderr)
+    );
+    let fed_json =
+        JsonValue::parse(&String::from_utf8(out_fed.stdout).expect("utf8")).expect("json");
+    assert_eq!(
+        fed_json.get("converged").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(fed_json.get("vcov_std_errors").is_some());
+
+    let out_sipp = Command::new(bin)
+        .args([
+            "glm",
+            "--csv",
+            sipp_csv.to_str().expect("path"),
+            "--y",
+            "p401",
+            "--x",
+            "age,educ,fsize,marr,twoearn,db,hown",
+            "--family",
+            "binomial",
+            "--link",
+            "logit",
+            "--vcov",
+            "hc3",
+            "--diagnostics",
+        ])
+        .output()
+        .expect("run genmod csv sipp");
+    assert!(
+        out_sipp.status.success(),
+        "genmod csv sipp failed: {}",
+        String::from_utf8_lossy(&out_sipp.stderr)
+    );
+    let sipp_json =
+        JsonValue::parse(&String::from_utf8(out_sipp.stdout).expect("utf8")).expect("json");
+    assert_eq!(
+        sipp_json.get("converged").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(sipp_json.get("hosmer_lemeshow").is_some());
+    assert!(sipp_json.get("binary_metrics").is_some());
+}

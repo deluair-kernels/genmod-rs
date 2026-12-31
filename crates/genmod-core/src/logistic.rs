@@ -5,7 +5,7 @@
 //! - Baseline-category Multinomial logistic regression (`LINK=GLOGIT`)
 
 use crate::error::{GenmodError, Result};
-use crate::linalg::{dot, lu_inv, spd_inv_and_logdet, spd_solve_vec, Mat};
+use crate::linalg::{dot, lu_inv, quad_form_sym, spd_inv_and_logdet, spd_solve_vec, Mat};
 use crate::math::{
     bfgs_minimize, brent_root, chi2_ppf, chi2_sf, expit, ln_binom, log1p_exp, log_sum_exp,
     norm_ppf, two_sided_norm_p,
@@ -208,8 +208,7 @@ fn eval_firth_state(
     let mut score = vec![0.0; p];
     for i in 0..n {
         let row = x.row(i);
-        let inv_row = info_inv.mul_vec(row)?;
-        let h_i = w_diag[i] * dot(row, &inv_row);
+        let h_i = w_diag[i] * quad_form_sym(&info_inv, row);
         hat.push(h_i);
         let adj = eff_n[i] * (y_prop[i] - pi[i]) + h_i * (0.5 - pi[i]);
         for j in 0..p {

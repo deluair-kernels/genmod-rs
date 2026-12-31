@@ -188,6 +188,128 @@ impl Mat {
     pub fn to_nested(&self) -> Vec<Vec<f64>> {
         (0..self.rows).map(|r| self.row(r).to_vec()).collect()
     }
+
+    /// Extracts a new matrix containing only the specified column indices.
+    pub fn select_columns(&self, cols: &[usize]) -> Self {
+        let new_p = cols.len();
+        let mut data = Vec::with_capacity(self.rows * new_p);
+        for r in 0..self.rows {
+            let row = self.row(r);
+            for &c in cols {
+                data.push(row[c]);
+            }
+        }
+        Self {
+            rows: self.rows,
+            cols: new_p,
+            data,
+        }
+    }
+}
+
+/// Computes the symmetric quadratic form `x^T * A * x` with zero heap allocations.
+#[inline]
+pub fn quad_form_sym(a: &Mat, x: &[f64]) -> f64 {
+    let p = a.cols;
+    let data = &a.data;
+    let x = &x[..p];
+    let mut total = 0.0;
+    for (i, (&xi, row)) in x.iter().zip(data.chunks_exact(p)).enumerate() {
+        let mut off_diag = 0.0;
+        for (&aij, &xj) in row[i + 1..].iter().zip(&x[i + 1..]) {
+            off_diag += aij * xj;
+        }
+        total += xi * (row[i] * xi + 2.0 * off_diag);
+    }
+    total
+}
+
+/// Identifies a maximal linearly independent column subset in left-to-right column order
+/// via sequential Householder QR (matching SAS `PROC GENMOD` / R `stats::glm` aliasing,
+/// which preserves earlier columns such as the intercept and aliases redundant trailing columns).
+///
+/// Returns `(active_columns_sorted, aliased_mask)` where `active_columns_sorted.len() == rank`.
+pub fn rank_revealing_columns(x: &Mat, rel_tol: f64) -> Result<(Vec<usize>, Vec<bool>)> {
+    let n = x.rows;
+    let p = x.cols;
+    if n == 0 || p == 0 {
+        return Err(GenmodError::InvalidInput("empty design matrix".to_string()));
+    }
+
+    // Store column-major copy: col j is at [j*n .. (j+1)*n]
+    let mut cols_buf = vec![0.0; n * p];
+    let mut orig_norms = vec![0.0; p];
+    for r in 0..n {
+        let row = x.row(r);
+        for c in 0..p {
+            let v = row[c];
+            cols_buf[c * n + r] = v;
+            orig_norms[c] += v * v;
+        }
+    }
+    for norm in &mut orig_norms {
+        *norm = norm.sqrt();
+    }
+
+    // Accepted Householder basis vectors (each stored with its starting row k and beta = 2 / ||v||^2)
+    let mut basis_vecs: Vec<(usize, f64, Vec<f64>)> = Vec::with_capacity(p.min(n));
+    let mut active = Vec::with_capacity(p.min(n));
+    let mut aliased = vec![true; p];
+    let scale_factor = (n.max(p) as f64).sqrt();
+
+    for j in 0..p {
+        let orig_n = orig_norms[j];
+        if !orig_n.is_finite() || orig_n <= 1e-15 {
+            continue;
+        }
+        let col = &mut cols_buf[j * n..(j + 1) * n];
+
+        // Apply all previously accepted Householder reflectors to column j
+        for (k, beta_h, v) in &basis_vecs {
+            let mut dot_vj = 0.0;
+            for (offset, &vk) in v.iter().enumerate() {
+                dot_vj += vk * col[*k + offset];
+            }
+            let s = *beta_h * dot_vj;
+            for (offset, &vk) in v.iter().enumerate() {
+                col[*k + offset] -= s * vk;
+            }
+        }
+
+        let k = basis_vecs.len();
+        if k >= n {
+            break;
+        }
+        let mut rem_sq = 0.0;
+        for &val in &col[k..n] {
+            rem_sq += val * val;
+        }
+        let rem_norm = rem_sq.sqrt();
+        if !rem_norm.is_finite() || rem_norm <= rel_tol * scale_factor * orig_n {
+            // Linearly dependent on earlier columns -> alias column j
+            continue;
+        }
+
+        // Accept column j and build its Householder reflector on rows k..n
+        active.push(j);
+        aliased[j] = false;
+
+        let x0 = col[k];
+        let alpha = if x0 >= 0.0 { -rem_norm } else { rem_norm };
+        let mut v = Vec::with_capacity(n - k);
+        let v0 = x0 - alpha;
+        v.push(v0);
+        let mut v_norm_sq = v0 * v0;
+        for &val in &col[(k + 1)..n] {
+            v.push(val);
+            v_norm_sq += val * val;
+        }
+        if v_norm_sq > 1e-30 {
+            basis_vecs.push((k, 2.0 / v_norm_sq, v));
+        }
+    }
+
+    Ok((active, aliased))
 }
 
 /// Dot product of two slices.
@@ -213,7 +335,7 @@ pub fn cholesky(a: &Mat) -> Result<Mat> {
             }
             if i == j {
                 let diag = a.get(i, i) - sum;
-                if !diag.is_finite() || diag <= 1e-15 * a.get(i, i).abs().max(1.0) {
+                if !diag.is_finite() || diag <= 1e-12 * a.get(i, i).abs().max(1.0) {
                     return Err(GenmodError::SingularMatrix(format!(
                         "matrix is not positive definite at pivot {i} (diag={diag})"
                     )));
