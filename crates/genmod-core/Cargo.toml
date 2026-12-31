@@ -1,0 +1,9 @@
+[package]
+name = "genmod-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure std Rust library for enterprise GLM, GEE, ALR, WGEE, ZIP/ZINB, Firth/exact/ordinal/multinomial logistic regression, profile CIs, and DeLong ROC-AUC tests"
+
+[dependencies]

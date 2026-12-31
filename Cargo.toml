@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/genmod-core", "crates/genmod-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+description = "Enterprise exponential-family GLM, GEE (with small-sample SEs, QIC, ALR, WGEE), ZIP/ZINB, Firth & exact conditional logistic, ordinal/multinomial logit, profile-likelihood CIs, and DeLong ROC-AUC suite in pure std Rust"
+readme = "README.md"
+keywords = ["glm", "gee", "logistic-regression", "firth", "delong"]
+categories = ["science", "mathematics", "algorithms"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
